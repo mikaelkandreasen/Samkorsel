@@ -28,7 +28,7 @@ navn og nummer: chaufførens nummer står på bilen, og et tryk på et barn vise
 
 ```bash
 cp .env.example .env        # sæt mindst ADMIN_EMAIL
-docker compose up -d --build
+docker compose -f docker-compose.build.yml up -d --build
 ```
 
 Åbn <http://localhost:8080>. Ved første start (tom database) oprettes administratoren:
@@ -61,7 +61,7 @@ Containerens port må **ikke** være direkte tilgængelig fra internettet, da `T
 
 ### Bag Cloudflare Tunnel (cloudflared)
 
-Brug `TRUST_CLOUDFLARE=1` og `BASE_URL=https://dit.domæne`, når al trafik går gennem en Cloudflare Tunnel. Appen bruger så `CF-Connecting-IP` som besøgendes adresse og sætter sikre cookies. Port må ikke videresendes fra internettet. Se [docs/INSTALLATION.md](docs/INSTALLATION.md) for en komplet vejledning til Dockhand med færdigt image (`docker-compose.image.yml`) og tunnel.
+Brug `TRUST_CLOUDFLARE=1` og `BASE_URL=https://dit.domæne`, når al trafik går gennem en Cloudflare Tunnel. Appen bruger så `CF-Connecting-IP` som besøgendes adresse og sætter sikre cookies. Port må ikke videresendes fra internettet. Se [docs/INSTALLATION.md](docs/INSTALLATION.md) for en komplet vejledning til Dockhand med færdigt image (`docker-compose.yml`) og tunnel.
 
 ### Mail (eksempel: Brevo)
 

@@ -5,11 +5,17 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-09
+
+### Ændret
+- `docker-compose.yml` bruger nu som standard det færdige image fra GitHub (ingen build på serveren). Det undgår Dockhand-fejlen `mkdir /root/.docker: read-only file system`, uanset hvilken compose-sti stacken har.
+- Den byggende variant hedder nu `docker-compose.build.yml`. `docker-compose.image.yml` er udgået.
+
 ## [1.1.0] - 2026-12-09
 
 ### Tilføjet
 - Understøttelse af Cloudflare Tunnel: `TRUST_CLOUDFLARE=1` bruger `CF-Connecting-IP` og sætter sikre cookies.
-- `docker-compose.image.yml`: kør et færdigt image fra GitHub uden build på serveren (løser Dockhand-fejlen `mkdir /root/.docker: read-only file system`).
+- `docker-compose.image.yml`: kør et færdigt image fra GitHub uden build på serveren.
 - Valgfri `cloudflared`-service i begge compose-filer (profil `tunnel`).
 - `docs/INSTALLATION.md`: komplet vejledning til Dockhand og Cloudflare Tunnel.
 - `HOST_BIND` til at binde værtsporten til en bestemt adresse.

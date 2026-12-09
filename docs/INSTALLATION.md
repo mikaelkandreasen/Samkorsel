@@ -18,25 +18,26 @@ Menunavne i Dockhand og Cloudflare kan afvige lidt mellem versioner.
 
 Uden mail virker appen stadig: administratoren ser invitationslinket i appen og sender det selv.
 
-## 2. Vælg compose-fil
+## 2. Compose-filer
 
 | Fil | Bruges når |
 |---|---|
-| `docker-compose.image.yml` | **Anbefalet i Dockhand.** Henter et færdigt image fra GitHub. Der bygges intet på serveren. |
-| `docker-compose.yml` | Serveren bygger imaget selv fra `Dockerfile`. |
+| `docker-compose.yml` | **Standard, bruges af Dockhand.** Henter et færdigt image fra GitHub. Der bygges intet på serveren. |
+| `docker-compose.build.yml` | Bygger imaget selv fra `Dockerfile` (udvikling eller egen server med build). |
+
+Imaget udgives automatisk, når en version tagges (`v1.1.1` osv.). Pakken `ghcr.io/<ejer>/samkorsel` skal sættes til **Public** på GitHub (**Package settings → Change visibility**), ellers skal Dockhand have login til `ghcr.io`.
 
 ### Fejlen `mkdir /root/.docker: read-only file system`
 
-Fejlen opstår, når Dockhand forsøger at bygge et image (`Image … Building`), og dens egen container har en skrivebeskyttet `/root/.docker`. Det er et forhold ved Dockhand-containeren og ikke ved appen. To løsninger:
+Fejlen opstår, når Dockhand forsøger at *bygge* et image (loggen siger `Image … Building`), og dens egen container har en skrivebeskyttet `/root/.docker`. Det er et forhold ved Dockhand og ikke ved appen. Standardfilen bygger ikke, så den undgår fejlen. Ser du stadig `Building`, bruger stacken en gammel compose-fil: synkronisér repoet i Dockhand, og kontrollér at stacken peger på `docker-compose.yml`.
 
-- **Brug `docker-compose.image.yml`** (se ovenfor). Så er der ikke noget build. Det kræver, at imaget findes på GitHub. Det udgives automatisk, når en version tagges (`v1.1.0` osv.), og pakken `ghcr.io/<ejer>/samkorsel` skal sættes til **Public** under pakkens indstillinger på GitHub (**Package settings → Change visibility**), ellers skal Dockhand have login til `ghcr.io`.
-- **Eller giv Dockhand en skrivbar Docker-konfigurationsmappe.** Tilføj i Dockhands egen compose-fil fx `environment: DOCKER_CONFIG=/tmp/.docker` (og genstart Dockhand), eller monter en skrivbar mappe på `/root/.docker`.
+Vil du bygge på serveren alligevel, skal Dockhand have en skrivbar Docker-konfigurationsmappe, fx `DOCKER_CONFIG=/tmp/.docker` i Dockhands egen compose-fil (og genstart Dockhand).
 
 ## 3. Tilføj repoet og opret stacken i Dockhand
 
 1. Vælg det miljø (den Docker-host), appen skal køre på.
 2. **Git → Repositories → Add Repository**: URL `https://github.com/<ejer>/Samkorsel.git`, branch `main`, ingen credentials (offentligt repo).
-3. Opret en ny **stack fra Git**, navn `samkorsel`, vælg repoet og **compose-sti `docker-compose.image.yml`**.
+3. Opret en ny **stack fra Git**, navn `samkorsel`, vælg repoet og **compose-sti `docker-compose.yml`**.
 4. Sæt miljøvariabler (der ligger bevidst ingen `.env` i repoet):
 
 ```
@@ -55,7 +56,7 @@ SMTP_PASSWORD=<SMTP-nøglen>
 SMTP_FROM=Samkørsel <samkorsel@example.com>
 ```
 
-Lad `ADMIN_PASSWORD` stå **tom**, så udskrives et engangslink i containerens log. Pin gerne `SAMKORSEL_VERSION` til en bestemt version (fx `1.1.0`) i stedet for `latest`.
+Lad `ADMIN_PASSWORD` stå **tom**, så udskrives et engangslink i containerens log. Pin gerne `SAMKORSEL_VERSION` til en bestemt version (fx `1.1.1`) i stedet for `latest`.
 
 5. **Deploy.** Containeren skal blive *running* og efter lidt tid *healthy*.
 6. Test på lokalnettet: `http://<server-ip>:666/api/healthz` skal svare `{"ok": true, "version": "…"}`.
@@ -102,7 +103,7 @@ Vælg én af to veje:
 ## Opdatering
 
 - **Image-stack:** sæt `SAMKORSEL_VERSION` til den nye version (eller brug `latest`), og tryk **Deploy** med pull af nyt image.
-- **Build-stack:** synkronisér repoet og deploy. Versionen vises nederst i appen.
+- **Byggede stacks:** brug `docker-compose.build.yml`, synkronisér repoet og deploy. Versionen vises nederst i appen.
 - Data ligger i volumen `samkorsel-data` og bevares.
 
 ## Backup
@@ -114,7 +115,7 @@ Appen tager en backup pr. døgn og gemmer de seneste 14 i `/data/backups`. Kopi�
 
 | Symptom | Årsag og løsning |
 |---|---|
-| `mkdir /root/.docker: read-only file system` | Se afsnit 2. Brug `docker-compose.image.yml`. |
+| `mkdir /root/.docker: read-only file system` | Se afsnit 2. Synkronisér repoet; standardfilen bygger ikke. |
 | `pull access denied` / `unauthorized` ved image | Pakken på GitHub er ikke offentlig. Gør den offentlig, eller giv Dockhand login til `ghcr.io`. |
 | Invitationslink peger på `localhost` | `BASE_URL` mangler. |
 | "Ugyldig oprindelse" ved login | `BASE_URL` passer ikke til adressen i browseren. |

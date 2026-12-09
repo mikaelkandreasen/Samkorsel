@@ -7,7 +7,7 @@ Tak fordi du vil hjælpe! Små, fokuserede ændringer er nemmest at gennemgå.
 ```bash
 python3 app/server.py          # kræver Python 3.12+, ingen afhængigheder
 # eller
-docker compose up --build
+docker compose -f docker-compose.build.yml up --build
 ```
 
 Sæt miljøvariabler som i `.env.example` (mindst `ADMIN_EMAIL`, og `DATA_DIR=./data` ved kørsel uden Docker).
