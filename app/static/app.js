@@ -35,7 +35,7 @@ function dayDate(key, i){ const d = weekMonday(key); d.setUTCDate(d.getUTCDate()
 const fmtDay = d => d.getUTCDate() + '. ' + MONTHS[d.getUTCMonth()];
 
 // ---------- tilstand ----------
-const S = {view:'login', me:null, teams:[], vehicles:[], teamId:null, week:defaultWeek(),
+const S = {modal:null, view:'login', me:null, teams:[], vehicles:[], teamId:null, week:defaultWeek(),
            data:null, stats:null, admin:null, accept:null, msg:'', link:null, forgot:false};
 const openKeys = new Set();
 const params = () => new URLSearchParams(location.hash.slice(1));
@@ -89,6 +89,10 @@ async function refresh(){
 }
 
 // ---------- hjælpere til visning ----------
+const fmtPhone = p => { const m = String(p || '').match(/^(\+45)?(\d{8})$/); return m ? (m[1] ? '+45 ' : '') + m[2].replace(/(\d\d)(?=\d)/g, '$1 ') : (p || ''); };
+const telHref = p => 'tel:' + (/^\d{8}$/.test(p) ? '+45' + p : p);
+const phoneLink = p => p ? `<a href="${esc(telHref(p))}">📞 ${esc(fmtPhone(p))}</a>` : '<span class="muted">intet nummer</span>';
+const childBtn = (c, cls) => `<button type="button" class="${cls}" data-act="child" data-id="${c.id}" title="Se forældrenes telefonnumre">${esc(c.name)}</button>`;
 const team = () => S.teams.find(t => t.id === S.teamId);
 const isTeamAdmin = () => (team() || {}).role === 'admin';
 const linkBox = l => l ? `<div class="linkbox"><div>${l.emailed ? `✅ Mail sendt til ${esc(l.email)}.` :
@@ -121,6 +125,8 @@ function acceptHTML(){
     ${S.msg ? `<div class="error">${esc(S.msg)}</div>` : ''}
     <p>${esc(info.email)}</p>
     ${invite ? `<label>Dit navn (vises for de andre forældre)<input name="name" value="${esc(info.name)}" maxlength="60" required></label>` : ''}
+    ${invite ? `<label>Telefonnummer<input name="phone" type="tel" autocomplete="tel" placeholder="12 34 56 78" required></label>
+    <p>Dit navn og telefonnummer vises for de andre medlemmer af dine hold, så I kan kontakte hinanden om kørsel.</p>` : ''}
     <label>Adgangskode (mindst 8 tegn)<input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
     <label>Gentag adgangskode<input name="password2" type="password" minlength="8" autocomplete="new-password" required></label>
     <button class="primary">${invite ? 'Opret og log ind' : 'Gem og log ind'}</button></form></div>`;
@@ -145,9 +151,10 @@ function slotHTML(day, dir, label){
     h += `<div class="car"><div class="car-head"><strong class="${mine ? 'mine' : ''}">${esc(c.driver)} kører</strong>
       <span class="badge ${left === 0 ? 'full' : ''}">${left === 0 ? 'Fuld' : left + ' ledig' + (left > 1 ? 'e' : '')} · ${c.riders.length}/${c.seats}</span>
       ${mine || isTeamAdmin() ? `<button type="button" class="x" title="Fjern bil" data-act="delcar" data-id="${c.id}">✕</button>` : ''}</div>
+      <div class="note">${phoneLink(c.phone)}</div>
       <div class="note">${esc(c.vehicle)}${kids.length ? ' · forælder til ' + esc(kids.join(', ')) : ''}${c.note ? ' · ' + esc(c.note) : ''}</div>`;
     if (c.riders.length) h += `<div class="chips">` + c.riders.map(r =>
-      `<span class="chip${byId[r] && isMine(byId[r]) ? ' mine' : ''}">${esc(byId[r] ? byId[r].name : '?')}<button type="button" class="x" title="Fjern fra bilen" data-act="delrider" data-car="${c.id}" data-child="${r}">×</button></span>`).join('') + `</div>`;
+      `<span class="chip${byId[r] && isMine(byId[r]) ? ' mine' : ''}">${byId[r] ? childBtn(byId[r], 'chipname') : '?'}<button type="button" class="x" title="Fjern fra bilen" data-act="delrider" data-car="${c.id}" data-child="${r}">×</button></span>`).join('') + `</div>`;
     if (left > 0 && notRiding.length)
       h += `<form class="inline" data-form="addrider" data-car="${c.id}"><select name="child">${childOpts(notRiding)}</select><button class="primary">Kør med</button></form>`;
     if (mine){
@@ -159,7 +166,7 @@ function slotHTML(day, dir, label){
     h += `</div>`;
   }
   if (cars.length && missing.length)
-    h += `<div class="muted">Mangler plads:</div><div class="chips">` + sortMine(missing).map(c => `<span class="chip plain warn">${esc(c.name)}</span>`).join('') + `</div>`;
+    h += `<div class="muted">Mangler plads:</div><div class="chips">` + sortMine(missing).map(c => childBtn(c, 'chip plain warn chipname')).join('') + `</div>`;
   h += `<details class="add" data-key="${key}"${openKeys.has(key) ? ' open' : ''}><summary>+ Jeg kan køre</summary>`;
   if (!S.vehicles.length) h += `<p class="muted">Du har ingen biler endnu.</p><button type="button" data-act="goacct">Opret din bil</button>`;
   else if (!myFree.length) h += `<p class="muted">Alle dine biler er allerede med.</p>`;
@@ -178,15 +185,15 @@ function childrenPanel(D){
   else h += `<form class="form" data-form="mychildren"><div class="hint">Vælg dine egne børn, så de bliver markeret i ugeplanen.</div>` +
     D.children.map(c => `<label class="check"><input type="checkbox" name="c${c.id}" ${isMine(c) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') +
     `<button class="primary">Gem mine børn</button></form>`;
-  if (isTeamAdmin()) h += `<hr><form class="row" data-form="addchildren"><label>Tilføj børn (flere med komma)<input name="names" required></label><button class="primary">Tilføj</button></form>
-    <div class="chips">` + D.children.map(c => `<span class="chip">${esc(c.name)}<button type="button" class="x" title="Fjern barn" data-act="delchild" data-id="${c.id}" data-name="${esc(c.name)}">×</button></span>`).join('') + `</div>`;
+  if (isTeamAdmin()) h += `<hr><form class="row" data-form="addchildren"><label>Tilføj børn – fornavn og efternavn (flere adskilles med komma)<input name="names" placeholder="Ida Nielsen, Agnes Holm" required></label><button class="primary">Tilføj</button></form>
+    <div class="chips">` + D.children.map(c => `<span class="chip">${childBtn(c, 'chipname')}<button type="button" class="x" title="Fjern barn" data-act="delchild" data-id="${c.id}" data-name="${esc(c.name)}">×</button></span>`).join('') + `</div>`;
   return h + `</details>`;
 }
 function membersPanel(D){
   const ta = isTeamAdmin();
   let h = `<details class="panel" data-key="p-members"${openKeys.has('p-members') ? ' open' : ''}><summary>Medlemmer (${D.members.length})</summary>
     <table><tr><th>Navn</th><th>Rolle</th><th></th></tr>` + D.members.map(m => `<tr><td>${esc(m.name)}${m.invited ? ' <span class="tag warn">inviteret</span>' : ''}
-      ${m.email ? `<div class="hint">${esc(m.email)}</div>` : ''}</td>
+      <div class="hint">${m.phone ? phoneLink(m.phone) : ''}${m.email ? (m.phone ? ' · ' : '') + esc(m.email) : ''}</div></td>
       <td>${ta ? `<select data-act-change="role" data-uid="${m.id}"><option value="member"${m.role === 'member' ? ' selected' : ''}>Medlem</option><option value="admin"${m.role === 'admin' ? ' selected' : ''}>Holdadmin</option></select>` : (m.role === 'admin' ? 'Holdadmin' : 'Medlem')}</td>
       <td class="r">${ta || m.id === S.me.id ? `<button type="button" class="x" title="${m.id === S.me.id ? 'Forlad holdet' : 'Fjern fra holdet'}" data-act="delmember" data-uid="${m.id}" data-self="${m.id === S.me.id ? 1 : 0}">✕</button>` : ''}</td></tr>`).join('') + `</table>`;
   if (ta) h += `<form class="form" data-form="invite"><div class="hint">Invitér en forælder – de får et link på mail til at oprette en adgangskode.</div>
@@ -224,7 +231,10 @@ function teamHTML(){
 // ---------- konto & biler ----------
 function accountHTML(){
   return `<div class="card"><h2>Min konto</h2><p class="hint">${esc(S.me.email)}</p>
-    <form class="row" data-form="account"><label>Navn<input name="name" value="${esc(S.me.name)}" maxlength="60" required></label><button class="primary">Gem</button></form></div>
+    ${S.me.phone ? '' : '<div class="error">Tilføj dit telefonnummer for at komme videre – så de andre forældre kan kontakte dig om kørsel.</div>'}
+    <form class="row" data-form="account"><label>Navn<input name="name" value="${esc(S.me.name)}" maxlength="60" required></label>
+    <label>Telefonnummer<input name="phone" type="tel" autocomplete="tel" value="${esc(fmtPhone(S.me.phone))}" placeholder="12 34 56 78" required></label><button class="primary">Gem</button></form>
+    <p class="hint">Navn og telefonnummer vises for medlemmer af de hold, du er med i.</p></div>
   <div class="card"><h2>Mine biler</h2>
     <p class="hint">Opret de biler, du kører med. Pladser = børn du kan have med ud over dig selv. Hver dag vælger du selv, hvor mange pladser du tilbyder.</p>
     ${S.vehicles.length ? `<table class="t"><tr><th>Navn</th><th>Pladser</th><th></th></tr>` + S.vehicles.map(v => `<tr><td colspan="3"><form class="row" data-form="vehicle" data-id="${v.id}">
@@ -256,13 +266,26 @@ function adminHTML(){
     <button class="primary">Send invitation</button></form>${linkBox(S.link)}
     <p class="hint">Findes e-mailen allerede, bliver brugeren blot tilføjet til holdet.</p></div>
   <div class="card"><h2>Brugere (${A.users.length})</h2><table class="t"><tr><th>Bruger</th><th>Hold</th><th></th></tr>` +
-    A.users.map(u => `<tr><td>${esc(u.name || '–')}<div class="hint">${esc(u.email)}</div>
+    A.users.map(u => `<tr><td>${esc(u.name || '–')}<div class="hint">${esc(u.email)}${u.phone ? ' · ' + esc(fmtPhone(u.phone)) : ''}</div>
       ${u.is_admin ? '<span class="tag">Admin</span> ' : ''}${u.invited ? '<span class="tag warn">Inviteret</span> ' : ''}${u.active ? '' : '<span class="tag warn">Deaktiveret</span>'}</td>
       <td><div class="chips">${u.teams.map(t => `<span class="chip">${esc(t.name)}${t.role === 'admin' ? ' ★' : ''}<button type="button" class="x" title="Fjern fra holdet" data-act="admrmmember" data-team="${t.id}" data-uid="${u.id}">×</button></span>`).join('')}</div></td>
       <td class="r"><button type="button" data-act="userlink" data-id="${u.id}">${u.invited ? 'Send invitation igen' : 'Nulstil kode'}</button>
       ${u.id === S.me.id ? '' : `<button type="button" data-act="useractive" data-id="${u.id}" data-v="${u.active ? 0 : 1}">${u.active ? 'Deaktiver' : 'Aktiver'}</button>
       <button type="button" data-act="useradmin" data-id="${u.id}" data-v="${u.is_admin ? 0 : 1}">${u.is_admin ? 'Fjern admin' : 'Gør til admin'}</button>
       <button type="button" class="danger" data-act="deluser" data-id="${u.id}" data-name="${esc(u.name || u.email)}">Slet</button>`}</td></tr>`).join('') + `</table></div>`;
+}
+
+// ---------- popup: barn og forældre ----------
+function modalHTML(){
+  const D = S.data, c = D && D.children.find(x => x.id === S.modal);
+  if (!c) return '';
+  const parents = c.parents.map(id => D.members.find(m => m.id === id)).filter(Boolean);
+  return `<div class="overlay" data-act="overlay"><div class="modal" role="dialog" aria-modal="true">
+    <button type="button" class="x close" data-act="closemodal" aria-label="Luk">✕</button>
+    <h2>${esc(c.name)}</h2><div class="hint">Forældre</div>` +
+    (parents.length ? `<ul class="plist">` + parents.map(p => `<li><strong>${esc(p.name)}</strong><br>${phoneLink(p.phone)}</li>`).join('') + `</ul>`
+      : `<p class="muted">Ingen forældre er knyttet til barnet endnu. Forældre markerer deres børn under “Børn”.</p>`) +
+    `</div></div>`;
 }
 
 // ---------- ramme ----------
@@ -280,10 +303,12 @@ function headerHTML(){
     <button type="button" data-act="logout">Log ud</button></div></header>`;
 }
 function render(){
+  if (S.me && !S.me.phone && S.view === 'team') S.view = 'account';
   let h;
   if (S.view === 'login') h = loginHTML();
   else if (S.view === 'accept') h = acceptHTML();
   else h = headerHTML() + `<main>${S.view === 'account' ? accountHTML() : S.view === 'admin' ? adminHTML() : teamHTML()}</main>`;
+  if (S.modal && S.view === 'team') h += modalHTML();
   $('#app').innerHTML = h;
   if (S.me) setHash();
 }
@@ -301,6 +326,9 @@ document.addEventListener('click', e => {
   if (!b) return;
   const d = b.dataset, t = S.teamId;
   switch (d.act){
+    case 'child': S.modal = +d.id; return render();
+    case 'closemodal': S.modal = null; return render();
+    case 'overlay': if (e.target === b){ S.modal = null; render(); } return;
     case 'gohome': return goView('team');
     case 'goacct': return goView('account');
     case 'goadmin': return goView('admin');
@@ -333,6 +361,7 @@ document.addEventListener('click', e => {
   }
 });
 
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.modal){ S.modal = null; render(); } });
 document.addEventListener('change', e => {
   const el = e.target;
   if (el.dataset.actChange === 'team'){ S.teamId = +el.value; return act(() => Promise.resolve()); }
@@ -359,7 +388,7 @@ document.addEventListener('submit', async e => {
     case 'accept':
       if (v.password !== v.password2){ S.msg = 'Adgangskoderne er ikke ens'; return render(); }
       try {
-        const m = await api('POST', '/api/accept', {token: S.accept.token, password: v.password, name: v.name});
+        const m = await api('POST', '/api/accept', {token: S.accept.token, password: v.password, name: v.name, phone: v.phone});
         history.replaceState(null, '', location.pathname); S.msg = ''; S.accept = null; applyMe(m); S.view = 'team'; await loadTeam();
       } catch(err){ S.msg = err.message; }
       return render();
@@ -373,7 +402,7 @@ document.addEventListener('submit', async e => {
     case 'invite': return act(async () => { S.link = {...await api('POST', `/api/teams/${t}/invite`, v), email: v.email}; });
     case 'teamsettings': return act(() => api('POST', `/api/teams/${t}`, {name: v.name,
       days: DAYS.map((_, i) => i).filter(i => 'd' + i in v)}), 'Gemt');
-    case 'account': return act(() => api('POST', '/api/account', {name: v.name}), 'Gemt');
+    case 'account': return act(() => api('POST', '/api/account', {name: v.name, phone: v.phone}), 'Gemt');
     case 'vehicle': return act(() => api('POST', '/api/vehicles', {id: d.id || undefined, name: v.name, capacity: v.capacity}), d.id ? 'Gemt' : 'Bil oprettet');
     case 'password': return act(async () => { await api('POST', '/api/password', {current: v.current, new: v.new}); f.reset(); }, 'Adgangskode skiftet');
     case 'newteam': return act(() => api('POST', '/api/admin/teams', {name: v.name}));

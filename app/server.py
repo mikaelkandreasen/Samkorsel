@@ -41,6 +41,7 @@ SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
 SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER or "samkorsel@localhost")
 BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", "14"))
+MAIL_ENABLED = bool(SMTP_HOST and (SMTP_USER or SMTP_SECURITY == "none"))
 
 SESSION_SECONDS = 30 * 86400
 INVITE_SECONDS = 7 * 86400
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS users (
     email      TEXT NOT NULL UNIQUE COLLATE NOCASE,
     name       TEXT NOT NULL DEFAULT '',
     pw_hash    TEXT,
+    phone      TEXT NOT NULL DEFAULT '',
     is_admin   INTEGER NOT NULL DEFAULT 0,
     active     INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL
@@ -149,6 +151,8 @@ def init_db():
             DB_PATH.rename(DATA_DIR / f"samkorsel.v1-{int(time.time())}.db")
     with closing(db()) as conn, conn:
         conn.executescript(SCHEMA)
+        if "phone" not in {r["name"] for r in conn.execute("PRAGMA table_info(users)")}:
+            conn.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
         conn.execute("PRAGMA journal_mode = WAL")
 
 
@@ -214,7 +218,7 @@ def rl_clear(key):
 # ---------- mail ----------
 def send_mail(to, subject, body):
     """Returnerer (ok, fejltekst)."""
-    if not SMTP_HOST:
+    if not MAIL_ENABLED:
         return False, "Mail er ikke sat op på serveren"
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Subject"] = SMTP_FROM, to, subject
@@ -281,6 +285,17 @@ def as_int(v, label, lo, hi):
     return n
 
 
+def clean_phone(v, required=True):
+    p = re.sub(r"[\s\-().]", "", str(v or ""))
+    if not p and not required:
+        return ""
+    if p.startswith("0045"):
+        p = "+45" + p[4:]
+    if not re.fullmatch(r"\+?\d{8,15}", p):
+        raise ApiError(400, "Skriv et gyldigt telefonnummer (fx 12 34 56 78)")
+    return p
+
+
 def parse_days(v):
     if not isinstance(v, list):
         raise ApiError(400, "Ugedage er ugyldige")
@@ -339,7 +354,8 @@ def me_payload(conn, u):
                  "WHERE m.user_id=? ORDER BY t.name COLLATE NOCASE", (u["id"],))]
     vehicles = [dict(r) for r in conn.execute(
         "SELECT id,name,capacity FROM vehicles WHERE user_id=? ORDER BY name COLLATE NOCASE", (u["id"],))]
-    return {"user": {"id": u["id"], "email": u["email"], "name": u["name"], "is_admin": bool(u["is_admin"])},
+    return {"user": {"id": u["id"], "email": u["email"], "name": u["name"], "phone": u["phone"],
+                     "is_admin": bool(u["is_admin"])},
             "teams": teams, "vehicles": vehicles}
 
 
@@ -441,7 +457,8 @@ def r_me(ctx):
 
 def r_account(ctx):
     name = clean_name(ctx.body.get("name"), required=True)
-    ctx.conn.execute("UPDATE users SET name=? WHERE id=?", (name, ctx.user["id"]))
+    phone = clean_phone(ctx.body.get("phone"))
+    ctx.conn.execute("UPDATE users SET name=?, phone=? WHERE id=?", (name, phone, ctx.user["id"]))
     return {"ok": True}
 
 
@@ -485,7 +502,9 @@ def r_accept(ctx):
     t = token_row(ctx.conn, ctx.body.get("token"))
     check_new_password(ctx.body.get("password"))
     name = clean_name(ctx.body.get("name")) or t["name"] or t["email"].split("@")[0]
-    ctx.conn.execute("UPDATE users SET pw_hash=?, name=? WHERE id=?", (hash_pw(ctx.body["password"]), name, t["user_id"]))
+    phone = clean_phone(ctx.body.get("phone"), required=(t["purpose"] == "invite"))
+    ctx.conn.execute("UPDATE users SET pw_hash=?, name=?, phone=COALESCE(NULLIF(?, ''), phone) WHERE id=?",
+                     (hash_pw(ctx.body["password"]), name, phone, t["user_id"]))
     ctx.conn.execute("DELETE FROM tokens WHERE user_id=?", (t["user_id"],))
     ctx.conn.execute("DELETE FROM sessions WHERE user_id=?", (t["user_id"],))
     start_session(ctx, t["user_id"])
@@ -522,7 +541,7 @@ def r_forgot(ctx):
     rl_hit(("forgot", ctx.ip))
     email = str(ctx.body.get("email", "")).strip().lower()
     u = ctx.conn.execute("SELECT * FROM users WHERE email=? AND active=1", (email,)).fetchone()
-    if u and SMTP_HOST:
+    if u and MAIL_ENABLED:
         info = issue_link(ctx, u, notify=False)
         link = info["link"]
         threading.Thread(target=send_mail, daemon=True, args=(
@@ -616,10 +635,13 @@ def r_member_remove(ctx, tid, uid):
 
 def r_add_children(ctx, tid):
     need_manage(ctx, tid)
-    names = [clean_name(n, "Navn", 40) for n in re.split(r"[,\n;]", str(ctx.body.get("names", "")))]
+    names = [clean_name(n, "Navn", 80) for n in re.split(r"[,\n;]", str(ctx.body.get("names", "")))]
     names = [n for n in names if n]
     if not names:
         raise ApiError(400, "Skriv mindst ét navn")
+    for n in names:
+        if len(n.split()) < 2:
+            raise ApiError(400, f"Skriv både fornavn og efternavn: {n}")
     for n in names:
         ctx.conn.execute("INSERT OR IGNORE INTO children(team_id,name) VALUES (?,?)", (int(tid), n))
     return {"ok": True}
@@ -658,18 +680,18 @@ def r_week(ctx, tid, week):
     children = [{"id": r["id"], "name": r["name"], "parents": parents.get(r["id"], [])}
                 for r in conn.execute("SELECT id,name FROM children WHERE team_id=? ORDER BY name COLLATE NOCASE", (team["id"],))]
     cars = []
-    for c in conn.execute("SELECT c.*, u.name AS driver, v.name AS vehicle, v.capacity FROM cars c "
+    for c in conn.execute("SELECT c.*, u.name AS driver, u.phone AS phone, v.name AS vehicle, v.capacity FROM cars c "
                           "JOIN users u ON u.id=c.user_id JOIN vehicles v ON v.id=c.vehicle_id "
                           "WHERE c.team_id=? AND c.week=? ORDER BY c.id", (team["id"], week)):
         cars.append({"id": c["id"], "day": c["day"], "dir": c["dir"], "user_id": c["user_id"],
-                     "driver": c["driver"] or "?", "vehicle_id": c["vehicle_id"], "vehicle": c["vehicle"],
+                     "driver": c["driver"] or "?", "phone": c["phone"], "vehicle_id": c["vehicle_id"], "vehicle": c["vehicle"],
                      "capacity": c["capacity"], "seats": c["seats"], "note": c["note"],
                      "riders": [r["child_id"] for r in conn.execute(
                          "SELECT child_id FROM riders WHERE car_id=? ORDER BY rowid", (c["id"],))]})
     members = [{"id": r["id"], "name": r["name"] or r["email"].split("@")[0], "role": r["role"],
-                "invited": r["pw_hash"] is None, "email": r["email"] if role == "admin" else None}
+                "phone": r["phone"], "invited": r["pw_hash"] is None, "email": r["email"] if role == "admin" else None}
                for r in conn.execute(
-                   "SELECT u.id,u.name,u.email,u.pw_hash,m.role FROM memberships m JOIN users u ON u.id=m.user_id "
+                   "SELECT u.id,u.name,u.email,u.phone,u.pw_hash,m.role FROM memberships m JOIN users u ON u.id=m.user_id "
                    "WHERE m.team_id=? ORDER BY u.name COLLATE NOCASE", (team["id"],))]
     return {"team": {"id": team["id"], "name": team["name"], "days": days_list(team["days"]), "role": role},
             "children": children, "cars": cars, "members": members}
@@ -772,12 +794,12 @@ def r_admin_overview(ctx):
         "(SELECT COUNT(*) FROM children WHERE team_id=t.id) AS children FROM teams t ORDER BY t.name COLLATE NOCASE")]
     users = []
     for u in conn.execute("SELECT * FROM users ORDER BY name COLLATE NOCASE, email"):
-        users.append({"id": u["id"], "email": u["email"], "name": u["name"], "is_admin": bool(u["is_admin"]),
+        users.append({"id": u["id"], "email": u["email"], "name": u["name"], "phone": u["phone"], "is_admin": bool(u["is_admin"]),
                       "active": bool(u["active"]), "invited": u["pw_hash"] is None,
                       "teams": [{"id": r["id"], "name": r["name"], "role": r["role"]} for r in conn.execute(
                           "SELECT t.id,t.name,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
                           "WHERE m.user_id=? ORDER BY t.name COLLATE NOCASE", (u["id"],))]})
-    return {"teams": teams, "users": users, "mail_configured": bool(SMTP_HOST), "base_url": BASE_URL}
+    return {"teams": teams, "users": users, "mail_configured": MAIL_ENABLED, "base_url": BASE_URL}
 
 
 def r_admin_new_team(ctx):

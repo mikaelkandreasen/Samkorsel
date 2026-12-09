@@ -85,3 +85,14 @@ td.r,th.r{text-align:right!important}
 .car-head .x{margin-left:auto}
 .row label{display:grid;gap:.15rem;font-size:.85rem;color:var(--muted)}
 .row label.check{display:flex}
+
+.chipname{border:0;background:none;padding:0;cursor:pointer;color:inherit;text-align:left}
+.chipname:hover{text-decoration:underline}
+button.chip.chipname{padding:.05rem .6rem}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:grid;place-items:center;padding:1rem;z-index:20}
+.modal{background:var(--card);border-radius:16px;padding:1.2rem;width:100%;max-width:360px;position:relative}
+.modal h2{margin:0 0 .6rem;font-size:1.15rem;padding-right:2rem}
+.modal .close{position:absolute;top:.6rem;right:.6rem;font-size:1.1rem}
+.plist{list-style:none;padding:0;margin:.4rem 0 0;display:grid;gap:.7rem}
+.plist a{font-size:1.05rem}
+.car-head strong{flex:1 1 7rem;overflow-wrap:break-word}

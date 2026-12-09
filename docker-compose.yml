@@ -15,13 +15,13 @@ services:
       # Første opstart (tom database): opretter administratoren.
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      # Mail til invitationer (valgfrit – uden mail vises linket til administratoren)
-      SMTP_HOST: ${SMTP_HOST:-}
+      # Mail via Brevo (SMTP-relay). Uden SMTP_USER/SMTP_PASSWORD vises invitationslinks i appen i stedet.
+      SMTP_HOST: ${SMTP_HOST:-smtp-relay.brevo.com}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_FROM: ${SMTP_FROM:-Samkørsel <samkorsel@saem.dk>}
     volumes:
       - samkorsel-data:/data
 
