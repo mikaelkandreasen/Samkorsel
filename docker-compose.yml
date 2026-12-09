@@ -1,27 +1,26 @@
-# Samkørsel – kører på NUC10 (192.168.1.212) på port 666.
-# Reverse proxy: https://samkorsel.saem.dk  ->  http://192.168.1.212:666
-# Variabler sættes i Dockhand (Environment) eller i en .env ved siden af denne fil.
+# Samkørsel. Alle indstillinger sættes via miljøvariabler (se .env.example og README.md).
 services:
   samkorsel:
     build: .
+    # image: ghcr.io/<ejer>/samkorsel:1.0.0   # alternativ til build: brug et udgivet image
     container_name: samkorsel
     restart: unless-stopped
     ports:
-      - "666:8080"
+      - "${HOST_PORT:-8080}:8080"
     environment:
-      TZ: Europe/Copenhagen
-      BASE_URL: ${BASE_URL:-https://samkorsel.saem.dk}
-      TRUST_PROXY: "1"
+      TZ: ${TZ:-Europe/Copenhagen}
+      BASE_URL: ${BASE_URL:-http://localhost:8080}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
       # Første opstart (tom database): opretter administratoren.
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      # Mail via Brevo (SMTP-relay). Uden SMTP_USER/SMTP_PASSWORD vises invitationslinks i appen i stedet.
-      SMTP_HOST: ${SMTP_HOST:-smtp-relay.brevo.com}
+      # Mail (valgfrit – uden SMTP_USER/SMTP_PASSWORD vises invitationslinks i appen i stedet)
+      SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-      SMTP_FROM: ${SMTP_FROM:-Samkørsel <samkorsel@saem.dk>}
+      SMTP_FROM: ${SMTP_FROM:-}
     volumes:
       - samkorsel-data:/data
 

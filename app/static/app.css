@@ -96,3 +96,5 @@ button.chip.chipname{padding:.05rem .6rem}
 .plist{list-style:none;padding:0;margin:.4rem 0 0;display:grid;gap:.7rem}
 .plist a{font-size:1.05rem}
 .car-head strong{flex:1 1 7rem;overflow-wrap:break-word}
+
+.foot{text-align:center;color:var(--muted);font-size:.75rem;padding:1.5rem 1rem 1rem}

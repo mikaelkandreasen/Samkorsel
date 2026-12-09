@@ -1,48 +1,104 @@
 # Samkørsel
 
-Selvhostet ugeplan til samkørsel (fodbold/skole) med brugerlogin, flere hold og invitationer.
+Selvhostet ugeplan til samkørsel til fodbold, skole og fritidsaktiviteter. Erstatter det fælles Excel-ark:
+forældre opretter deres biler, tilbyder pladser pr. dag og sætter børn med – med login, flere hold og invitationer.
 
-## Roller
+- Ingen tredjepartsafhængigheder: kun Python-standardbiblioteket og SQLite
+- Kører i Docker, data i én SQLite-fil med automatisk backup
+- Dansk brugerflade · [MIT-licens](LICENSE) · [Changelog](CHANGELOG.md)
+
+## Funktioner
+
+**Roller**
 - **Administrator** (hele systemet): opretter hold, inviterer brugere, nulstiller adgangskoder, deaktiverer/sletter brugere.
 - **Holdadministrator** (fx træner): inviterer til og styrer sit eget hold – børn, medlemmer, ugedage.
-- **Medlem** (forælder): opretter egne biler, tilbyder pladser pr. dag og sætter børn med.
+- **Medlem** (forælder): opretter egne biler, tilbyder pladser og sætter børn med.
+- Man ser kun de hold, man er medlem af – også som administrator.
 
-## Navne og telefonnumre
-- Børn registreres med fornavn og efternavn.
-- Alle brugere registrerer deres telefonnummer (kræves ved oprettelse via invitation).
-- Medlemmer af et hold kan se hinandens navn og telefonnummer: chaufførens nummer står på bilen, og et tryk på et barn viser forældrenes numre. Andre hold og udenforstående ser intet.
-- Man ser kun de hold, man er medlem af. Det gælder også administratorer.
+**Biler og pladser**
+Hver bruger opretter sine biler (navn + antal pladser til børn ud over føreren). I ugeplanen vælger man pr. dag og retning
+("Kan aflevere" / "Kan hente") hvilken bil og hvor mange pladser man tilbyder den dag, op til bilens maksimum.
+Appen forhindrer overfyldte biler og sørger for, at et barn kun sidder i én bil pr. dag og retning.
 
-## Biler og pladser
-Under **Konto & biler** opretter hver bruger sine biler (navn + antal pladser til børn ud over én selv).
-I ugeplanen vælger man pr. dag og retning ("Kan aflevere" / "Kan hente") hvilken bil, og hvor mange pladser man tilbyder den dag (op til bilens max). Pladsantallet kan ændres bagefter.
+**Navne og telefonnumre**
+Børn registreres med fornavn og efternavn, og brugere angiver deres telefonnummer. Medlemmer af et hold kan se hinandens
+navn og nummer: chaufførens nummer står på bilen, og et tryk på et barn viser forældrenes numre.
 
-## Installation i Dockhand (NUC10, 192.168.1.212, port 666)
-1. Opret stack fra dette repo (eller upload mappen). `docker-compose.yml` bygger imaget og eksponerer **666 → 8080**.
-2. Sæt miljøvariabler (se `.env.example`): mindst `ADMIN_EMAIL`. `BASE_URL` er `https://samkorsel.saem.dk`.
-3. Start stacken. Er `ADMIN_PASSWORD` tom, står et engangslink i containerens log – åbn det og vælg adgangskode.
-4. Reverse proxy: `samkorsel.saem.dk` → `http://192.168.1.212:666`, med TLS.
-   Proxyen skal sende `Host`, `X-Forwarded-For` og `X-Forwarded-Proto` (Nginx Proxy Manager, Caddy og Traefik gør det som standard).
-5. DNS: A/CNAME for `samkorsel.saem.dk` til din offentlige adresse. Åbn kun 443 mod proxyen – **port 666 må ikke videresendes direkte fra internettet**, da appen ved `TRUST_PROXY=1` stoler på proxyens headere.
+## Kom i gang
 
-## Invitationer og mail (Brevo)
-Administrator/holdadmin skriver en e-mail → brugeren får et link (gyldigt 7 dage) til at oprette adgangskode og angive navn og telefonnummer.
-Findes e-mailen allerede, tilføjes brugeren blot til holdet.
+```bash
+cp .env.example .env        # sæt mindst ADMIN_EMAIL
+docker compose up -d --build
+```
 
-Mail sendes via Brevos SMTP-relay (`smtp-relay.brevo.com`, port 587, STARTTLS):
-1. I Brevo: **Settings → SMTP & API → SMTP**. Kopiér **Login** til `SMTP_USER` og generér en **SMTP-nøgle** til `SMTP_PASSWORD`.
-   Brug en SMTP-nøgle, ikke en API-nøgle, og brug ikke relay-adressen som login.
-2. Verificér afsenderen (eller godkend domænet `saem.dk` med SPF/DKIM) i Brevo og sæt `SMTP_FROM` til en verificeret adresse – ellers afvises mails.
-3. Er `SMTP_USER`/`SMTP_PASSWORD` tomme, vises invitationslinket i appen, så det kan kopieres og sendes manuelt.
+Åbn <http://localhost:8080>. Ved første start (tom database) oprettes administratoren:
+- Er `ADMIN_PASSWORD` tom, skrives et engangslink til at vælge adgangskode i containerens log (`docker logs samkorsel`).
+- Er den sat, bruges den som adgangskode.
 
-Mistet adgang uden mail? Lav et nødlink:
+Derefter: opret et hold under **Administration**, tilføj børnene, og invitér forældrene.
 
-    docker exec samkorsel python server.py --reset-link din@mail.dk
+## Konfiguration
+
+Alt styres med miljøvariabler (se `.env.example`):
+
+| Variabel | Standard | Beskrivelse |
+|---|---|---|
+| `HOST_PORT` | `8080` | Port på værten (compose) |
+| `BASE_URL` | `http://localhost:8080` | Offentlig adresse, bruges i invitationslinks |
+| `TRUST_PROXY` | `0` | `1` hvis al trafik går via en reverse proxy (se nedenfor) |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | – | Opretter administratoren ved første start |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | – | Mail til invitationer (valgfrit) |
+| `BACKUP_KEEP` | `14` | Antal daglige backups, der gemmes |
+| `DATA_DIR` | `/data` | Hvor databasen ligger |
+| `TZ` | `Europe/Copenhagen` | Tidszone |
+
+### Bag en reverse proxy (internettet)
+
+Kør appen bag en proxy med TLS (Nginx Proxy Manager, Caddy, Traefik …), der videresender til containerens port og sender
+`Host`, `X-Forwarded-For` og `X-Forwarded-Proto`. Sæt så `BASE_URL=https://dit.domæne` og `TRUST_PROXY=1`.
+Containerens port må **ikke** være direkte tilgængelig fra internettet, da `TRUST_PROXY=1` får appen til at stole på proxyens headere.
+
+### Mail (eksempel: Brevo)
+
+Invitationer og nulstilling sendes via SMTP. Er `SMTP_USER`/`SMTP_PASSWORD` tomme, vises linket i appen, så administratoren kan
+kopiere det og sende det selv. Med Brevo (SMTP-relay):
+
+1. I Brevo: **Settings → SMTP & API → SMTP**. Kopiér **Login** til `SMTP_USER` og generér en **SMTP-nøgle** til `SMTP_PASSWORD`
+   (en SMTP-nøgle, ikke en API-nøgle).
+2. Verificér afsenderen (eller godkend dit domæne med SPF/DKIM) i Brevo, og sæt `SMTP_FROM` til en verificeret adresse.
+3. `SMTP_HOST=smtp-relay.brevo.com`, `SMTP_PORT=587`, `SMTP_SECURITY=starttls`.
+
+### Mistet adgang
+
+Lav et nødlink til en bruger (kræver adgang til serveren):
+
+```bash
+docker exec samkorsel python server.py --reset-link bruger@example.com
+```
+
+## Data, backup og persondata
+
+- Databasen er `/data/samkorsel.db` (volumen `samkorsel-data`). Appen tager automatisk en backup pr. døgn i `/data/backups`.
+- Appen indeholder **børns fulde navne** og **forældres navn, e-mail og telefonnummer** – kun synligt for medlemmer af samme hold.
+  Den, der driver en instans, er dataansvarlig og skal selv sikre behandlingsgrundlag og information til de registrerede.
+  Sletter man et hold eller en bruger, slettes de tilknyttede data.
 
 ## Sikkerhed
-- Adgangskoder hashes med scrypt; sessioner er tilfældige tokens (HttpOnly, SameSite=Lax, Secure bag https), 30 dage med løbende forlængelse.
-- Forsøgsbegrænsning på login, glemt adgangskode og links; CSRF-beskyttelse (header + origin); CSP og andre sikkerhedsheadere.
-- Der gemmes børns navne og forældres navn, e-mail og telefonnummer – kun synligt for medlemmer af samme hold. Sletter man et hold, slettes børn og biler; sletter man en bruger, slettes brugerens oplysninger.
 
-## Data og backup
-SQLite i volumen `samkorsel-data` (`/data/samkorsel.db`). Der tages automatisk en backup pr. døgn i `/data/backups` (de seneste 14 gemmes).
+Se [SECURITY.md](SECURITY.md) for hvordan man rapporterer en sårbarhed, og hvad appen gør for at beskytte data
+(scrypt-hashede kodeord, sikre cookies, forsøgsbegrænsning, CSRF-beskyttelse, CSP m.m.).
+
+## Udvikling
+
+```bash
+python3 -m unittest discover -s tests -v   # tests
+pip install ruff && ruff check .           # lint
+```
+
+Se [CONTRIBUTING.md](CONTRIBUTING.md). Versionering følger [SemVer](https://semver.org/lang/da/); versionen står i `app/VERSION`
+og vises nederst i appen. Udgivelser tagges `vX.Y.Z`, hvorefter GitHub Actions bygger og udgiver Docker-imaget og en GitHub Release
+(se [docs/UDGIVELSE.md](docs/UDGIVELSE.md) for tjekliste til at gøre repoet offentligt).
+
+## Licens
+
+[MIT](LICENSE) © 2026 Mikael Kældsø Andreasen

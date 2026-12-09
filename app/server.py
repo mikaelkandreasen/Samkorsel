@@ -24,23 +24,32 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 # ---------- konfiguration ----------
-DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+def env(name, default=""):
+    """Miljøvariabel; tom streng behandles som ikke sat (praktisk med docker compose)."""
+    return os.environ.get(name) or default
+
+
+try:
+    VERSION = (Path(__file__).parent / "VERSION").read_text().strip()
+except OSError:
+    VERSION = "dev"
+DATA_DIR = Path(env("DATA_DIR", "/data"))
 DB_PATH = DATA_DIR / "samkorsel.db"
 BACKUP_DIR = DATA_DIR / "backups"
 STATIC = Path(__file__).parent / "static"
-PORT = int(os.environ.get("PORT", "8080"))
-BASE_URL = os.environ.get("BASE_URL", "http://localhost:8080").rstrip("/")
-TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"
-COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
-ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
-SMTP_HOST = os.environ.get("SMTP_HOST", "")
-SMTP_SECURITY = os.environ.get("SMTP_SECURITY", "starttls").lower()  # starttls | ssl | none
-SMTP_PORT = int(os.environ.get("SMTP_PORT", "465" if SMTP_SECURITY == "ssl" else "587"))
-SMTP_USER = os.environ.get("SMTP_USER", "")
-SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
-SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER or "samkorsel@localhost")
-BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", "14"))
+PORT = int(env("PORT", "8080"))
+BASE_URL = env("BASE_URL", "http://localhost:8080").rstrip("/")
+TRUST_PROXY = env("TRUST_PROXY", "0") == "1"
+COOKIE_SECURE = env("COOKIE_SECURE", "0") == "1"
+ADMIN_EMAIL = env("ADMIN_EMAIL").strip().lower()
+ADMIN_PASSWORD = env("ADMIN_PASSWORD")
+SMTP_HOST = env("SMTP_HOST")
+SMTP_SECURITY = env("SMTP_SECURITY", "starttls").lower()  # starttls | ssl | none
+SMTP_PORT = int(env("SMTP_PORT", "465" if SMTP_SECURITY == "ssl" else "587"))
+SMTP_USER = env("SMTP_USER")
+SMTP_PASSWORD = env("SMTP_PASSWORD")
+SMTP_FROM = env("SMTP_FROM", SMTP_USER or "samkorsel@localhost")
+BACKUP_KEEP = int(env("BACKUP_KEEP", "14"))
 MAIL_ENABLED = bool(SMTP_HOST and (SMTP_USER or SMTP_SECURITY == "none"))
 
 SESSION_SECONDS = 30 * 86400
@@ -279,7 +288,7 @@ def as_int(v, label, lo, hi):
     try:
         n = int(v)
     except (TypeError, ValueError):
-        raise ApiError(400, f"{label} er ugyldig")
+        raise ApiError(400, f"{label} er ugyldig") from None
     if not lo <= n <= hi:
         raise ApiError(400, f"{label} skal være mellem {lo} og {hi}")
     return n
@@ -856,7 +865,7 @@ def _R(method, pattern, fn, auth="user"):
 
 
 ROUTES = [
-    _R("GET", r"/api/healthz", lambda ctx: {"ok": True}, "public"),
+    _R("GET", r"/api/healthz", lambda ctx: {"ok": True, "version": VERSION}, "public"),
     _R("POST", r"/api/login", r_login, "public"),
     _R("POST", r"/api/logout", r_logout, "public"),
     _R("POST", r"/api/forgot", r_forgot, "public"),
@@ -931,7 +940,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data = json.loads(self.rfile.read(n))
         except ValueError:
-            raise ApiError(400, "Ugyldig JSON")
+            raise ApiError(400, "Ugyldig JSON") from None
         if not isinstance(data, dict):
             raise ApiError(400, "Ugyldig JSON")
         return data
@@ -1045,5 +1054,5 @@ if __name__ == "__main__":
     init_db()
     bootstrap_admin()
     threading.Thread(target=backup_loop, daemon=True).start()
-    print(f"Samkørsel kører på port {PORT}, data i {DATA_DIR}, adresse {BASE_URL}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    print(f"Samkørsel {VERSION} kører på port {PORT}, data i {DATA_DIR}, adresse {BASE_URL}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()  # noqa: S104 – skal lytte i containeren

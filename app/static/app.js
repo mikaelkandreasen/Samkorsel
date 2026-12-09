@@ -35,7 +35,7 @@ function dayDate(key, i){ const d = weekMonday(key); d.setUTCDate(d.getUTCDate()
 const fmtDay = d => d.getUTCDate() + '. ' + MONTHS[d.getUTCMonth()];
 
 // ---------- tilstand ----------
-const S = {modal:null, view:'login', me:null, teams:[], vehicles:[], teamId:null, week:defaultWeek(),
+const S = {version:'', modal:null, view:'login', me:null, teams:[], vehicles:[], teamId:null, week:defaultWeek(),
            data:null, stats:null, admin:null, accept:null, msg:'', link:null, forgot:false};
 const openKeys = new Set();
 const params = () => new URLSearchParams(location.hash.slice(1));
@@ -309,6 +309,7 @@ function render(){
   else if (S.view === 'accept') h = acceptHTML();
   else h = headerHTML() + `<main>${S.view === 'account' ? accountHTML() : S.view === 'admin' ? adminHTML() : teamHTML()}</main>`;
   if (S.modal && S.view === 'team') h += modalHTML();
+  if (S.version && S.view !== 'login' && S.view !== 'accept') h += `<footer class="foot">Samkørsel v${esc(S.version)} · MIT-licens</footer>`;
   $('#app').innerHTML = h;
   if (S.me) setHash();
 }
@@ -414,6 +415,7 @@ document.addEventListener('submit', async e => {
 
 // ---------- start ----------
 async function boot(){
+  api('GET', '/api/healthz').then(r => { S.version = r.version || ''; render(); }).catch(() => {});
   const p = params(), token = p.get('invite') || p.get('reset');
   if (token){
     try { S.accept = {token, info: await api('POST', '/api/token-info', {token})}; S.view = 'accept'; }

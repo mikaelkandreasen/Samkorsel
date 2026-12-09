@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: python -m unittest discover -s tests -v
+      - name: Lint
+        run: pip install ruff && ruff check .
+      - name: Frontend-syntaks
+        run: node --check app/static/app.js
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Byg image
+        run: docker build -t samkorsel:ci .
+      - name: Røgtest
+        run: |
+          docker run -d --name sk -p 8080:8080 samkorsel:ci
+          for i in $(seq 1 20); do curl -fs http://localhost:8080/api/healthz && break; sleep 1; done
+          curl -fs http://localhost:8080/api/healthz | grep -q '"ok": true'
+          docker logs sk
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

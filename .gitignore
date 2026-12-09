@@ -1,5 +1,24 @@
+# hemmeligheder og lokal konfiguration
+.env
+.env.*
+!.env.example
+
+# data
+*.db
+*.db-wal
+*.db-shm
+data/
+backups/
+
+# build/værktøj
 __pycache__/
 *.pyc
-*.db
+.ruff_cache/
+.venv/
+venv/
 *.zip
-.env
+
+# editor/OS
+.idea/
+.vscode/
+.DS_Store
