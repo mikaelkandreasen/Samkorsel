@@ -5,6 +5,12 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-09
+
+### Ændret
+- Release-workflowet kan nu startes manuelt (Actions → Release → Run workflow) og udgiver versionen i `app/VERSION`.
+- Workflowet springer oprettelse af GitHub Release over, hvis den allerede findes, og opretter ellers både tag og release.
+
 ## [1.1.1] - 2026-12-09
 
 ### Ændret

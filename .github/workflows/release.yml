@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*.*.*"]
+  # Manuel start: Actions > Release > Run workflow. Udgiver versionen i app/VERSION.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,11 +16,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Tjek at tag matcher app/VERSION
+      - name: Find version
+        id: v
         run: |
-          if [ "v$(cat app/VERSION)" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME matcher ikke app/VERSION ($(cat app/VERSION))"; exit 1
+          VERSION="$(tr -d '[:space:]' < app/VERSION)"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME matcher ikke app/VERSION ($VERSION)"; exit 1
           fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "minor=${VERSION%.*}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@v5
         with:
@@ -37,8 +43,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.v.outputs.version }}
+            type=raw,value=${{ steps.v.outputs.minor }}
             type=raw,value=latest
       - uses: docker/build-push-action@v6
         with:
@@ -50,8 +56,11 @@ jobs:
       - name: GitHub Release med noter fra CHANGELOG
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.v.outputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release v$VERSION findes allerede – springer over"; exit 0
+          fi
           awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
           [ -s notes.md ] || echo "Se CHANGELOG.md" > notes.md
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md
