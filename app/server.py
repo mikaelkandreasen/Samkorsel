@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import smtplib
 import sqlite3
 import ssl
@@ -61,6 +62,7 @@ SESSION_COOKIE = "sk_session"
 MIN_PASSWORD = 8
 
 WEEK_RE = re.compile(r"^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$")
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
 DIRS = ("aflever", "hent")
 DEFAULT_DAYS = "0,1,2,3,4"
@@ -141,6 +143,15 @@ CREATE TABLE IF NOT EXISTS child_needs (
     day      INTEGER NOT NULL CHECK (day BETWEEN 0 AND 6),
     dir      TEXT NOT NULL CHECK (dir IN ('aflever','hent')),
     PRIMARY KEY (child_id, day, dir)
+);
+-- Tidspunkter pr. ugedag og retning. week='' er holdets standard; en række med en uge er en undtagelse for netop den uge.
+CREATE TABLE IF NOT EXISTS team_times (
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    week    TEXT NOT NULL DEFAULT '',
+    day     INTEGER NOT NULL CHECK (day BETWEEN 0 AND 6),
+    dir     TEXT NOT NULL CHECK (dir IN ('aflever','hent')),
+    time    TEXT NOT NULL,
+    PRIMARY KEY (team_id, week, day, dir)
 );
 -- Undtagelser for en bestemt uge: needed=1 tilføjer behov, needed=0 fjerner det
 CREATE TABLE IF NOT EXISTS need_overrides (
@@ -782,7 +793,69 @@ def r_week(ctx, tid, week):
         standing.setdefault(r["child_id"], []).append({"day": r["day"], "dir": r["dir"]})
     return {"team": {"id": team["id"], "name": team["name"], "days": days_list(team["days"]), "role": role,
                      "weeks": weeks_list(team["weeks"]), "active": week_active(team["weeks"], week)},
-            "children": children, "cars": cars, "members": members, "needs": needs, "standing": standing}
+            "children": children, "cars": cars, "members": members, "needs": needs, "standing": standing,
+            "times": team_times(conn, team, week),
+            "time_defaults": [{"day": r["day"], "dir": r["dir"], "time": r["time"]} for r in conn.execute(
+                "SELECT day,dir,time FROM team_times WHERE team_id=? AND week='' ORDER BY day,dir", (team["id"],))]}
+
+
+def clean_time(v):
+    v = str(v or "").strip()
+    if v and not TIME_RE.match(v):
+        raise ApiError(400, "Skriv tidspunktet som tt:mm, fx 17:00")
+    return v
+
+
+def team_times(conn, team, week):
+    """Tidspunkter for ugen: [{day, dir, time, custom}] – standard for holdet, med ugens undtagelser ovenpå."""
+    days = set(days_list(team["days"]))
+    out = {}
+    for r in conn.execute("SELECT week,day,dir,time FROM team_times WHERE team_id=? AND week IN ('', ?) ORDER BY week",
+                          (team["id"], week)):
+        if r["day"] in days:
+            out[(r["day"], r["dir"])] = {"day": r["day"], "dir": r["dir"], "time": r["time"], "custom": r["week"] != ""}
+    return [out[k] for k in sorted(out)]
+
+
+def r_team_times(ctx, tid):
+    """Holdets standardtidspunkter pr. ugedag: aflevering og hentning."""
+    need_manage(ctx, tid)
+    items = ctx.body.get("times")
+    if not isinstance(items, list) or len(items) > 14:
+        raise ApiError(400, "Ugyldigt valg")
+    chosen = {}
+    for it in items:
+        if not isinstance(it, dict) or it.get("dir") not in DIRS:
+            raise ApiError(400, "Ugyldigt valg")
+        t = clean_time(it.get("time"))
+        if t:
+            chosen[(as_int(it.get("day"), "Dag", 0, 6), it["dir"])] = t
+    ctx.conn.execute("DELETE FROM team_times WHERE team_id=? AND week=''", (int(tid),))
+    for (day, d), t in sorted(chosen.items()):
+        ctx.conn.execute("INSERT INTO team_times(team_id,week,day,dir,time) VALUES (?,'',?,?,?)", (int(tid), day, d, t))
+    return {"ok": True}
+
+
+def r_week_time(ctx, tid):
+    """Tidspunkt for én dag/retning i én bestemt uge. Tomt tidspunkt fjerner ugens undtagelse."""
+    team = need_manage(ctx, tid)
+    b = ctx.body
+    week = week_key(b.get("week"))
+    day = as_int(b.get("day"), "Dag", 0, 6)
+    if day not in days_list(team["days"]):
+        raise ApiError(400, "Holdet kører ikke den dag")
+    if b.get("dir") not in DIRS:
+        raise ApiError(400, "Ugyldig retning")
+    if not week_active(team["weeks"], week):
+        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
+    t = clean_time(b.get("time"))
+    if t:
+        ctx.conn.execute("INSERT OR REPLACE INTO team_times(team_id,week,day,dir,time) VALUES (?,?,?,?,?)",
+                         (team["id"], week, day, b["dir"], t))
+    else:
+        ctx.conn.execute("DELETE FROM team_times WHERE team_id=? AND week=? AND day=? AND dir=?",
+                         (team["id"], week, day, b["dir"]))
+    return {"ok": True}
 
 
 def effective_needs(conn, team, week):
@@ -966,6 +1039,27 @@ def r_upsert_car(ctx, tid):
     return {"id": cur.lastrowid}
 
 
+def r_copy_week(ctx, tid):
+    """Kopiér brugerens egne biler fra en uge til en anden (uden passagerer), så man ikke skal oprette dem forfra hver uge."""
+    team, _ = need_member(ctx, tid)
+    src, dst = week_key(ctx.body.get("from"), "Fra-uge"), week_key(ctx.body.get("to"), "Til-uge")
+    if src == dst:
+        raise ApiError(400, "Vælg to forskellige uger")
+    if not week_active(team["weeks"], dst):
+        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
+    days = set(days_list(team["days"]))
+    copied = 0
+    for c in ctx.conn.execute("SELECT c.*, v.capacity FROM cars c JOIN vehicles v ON v.id=c.vehicle_id "
+                              "WHERE c.team_id=? AND c.week=? AND c.user_id=?", (team["id"], src, ctx.user["id"])).fetchall():
+        if c["day"] not in days:
+            continue
+        cur = ctx.conn.execute(
+            "INSERT OR IGNORE INTO cars(team_id,week,day,dir,user_id,vehicle_id,seats,note) VALUES (?,?,?,?,?,?,?,?)",
+            (team["id"], dst, c["day"], c["dir"], ctx.user["id"], c["vehicle_id"], min(c["seats"], c["capacity"]), c["note"]))
+        copied += cur.rowcount
+    return {"copied": copied}
+
+
 def car_in_team(ctx, tid, car_id):
     car = ctx.conn.execute("SELECT * FROM cars WHERE id=? AND team_id=?", (int(car_id), int(tid))).fetchone()
     if not car:
@@ -1113,6 +1207,9 @@ ROUTES = [
     _R("POST", r"/api/teams/(\d+)/children/(\d+)/needs", r_child_needs),
     _R("POST", r"/api/teams/(\d+)/needs", r_week_need),
     _R("POST", r"/api/teams/(\d+)/allocate", r_allocate),
+    _R("POST", r"/api/teams/(\d+)/copy-week", r_copy_week),
+    _R("POST", r"/api/teams/(\d+)/times", r_team_times),
+    _R("POST", r"/api/teams/(\d+)/times/week", r_week_time),
     _R("POST", r"/api/teams/(\d+)/mychildren", r_my_children),
     _R("GET", r"/api/teams/(\d+)/week/([\w-]+)", r_week),
     _R("POST", r"/api/teams/(\d+)/cars", r_upsert_car),
@@ -1199,6 +1296,8 @@ class Handler(BaseHTTPRequestHandler):
                         self._csrf()
                     body = self._body() if method == "POST" else {}
                     with closing(db()) as conn, conn:
+                        if method != "GET":
+                            conn.execute("BEGIN IMMEDIATE")  # skrivelås før kontrol, så to samtidige forespørgsler ikke overfylder en bil
                         ctx = Ctx(self, conn, body)
                         if auth != "public":
                             ctx.user = current_user(ctx)
@@ -1286,4 +1385,12 @@ if __name__ == "__main__":
     bootstrap_admin()
     threading.Thread(target=backup_loop, daemon=True).start()
     print(f"Samkørsel {VERSION} kører på port {PORT}, data i {DATA_DIR}, adresse {BASE_URL}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()  # noqa: S104 – skal lytte i containeren
+    httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)  # noqa: S104 – skal lytte i containeren
+
+    def stop(*_):  # docker stop sender SIGTERM: afslut pænt i stedet for at vente på SIGKILL
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    httpd.serve_forever()
+    httpd.server_close()

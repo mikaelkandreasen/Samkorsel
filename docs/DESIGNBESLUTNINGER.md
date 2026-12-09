@@ -1,0 +1,112 @@
+# Designbeslutninger: spørgsmål og svar
+
+Denne fil samler de spørgsmål, en rutineret planlægger af forældrekørsel og en rutineret udvikler ville stille til Samkørsel,
+og hvad appen gør ved dem. Hvert svar siger, om det er **gjort** (og i hvilken version), **dokumenteret** eller **bevidst fravalgt**.
+
+## A. Spørgsmål fra en rutineret kørselsplanlægger
+
+**1. Hvordan ser jeg hurtigt, hvem der mangler en plads?**
+Gjort (1.2.0). Hvert barn har et behov for kørsel pr. dag og retning. Ugeplanen viser pr. dag og retning, hvor mange der har
+behov, hvor mange der har plads, og hvem der mangler (rødt). Øverst står et ugeoverblik.
+
+**2. Skal børn ikke have kørsel alle dage? Hvem bestemmer det?**
+Gjort (1.2.0). Nye børn starter med behov alle holdets dage, aflevering og hentning. Barnets forældre og holdadministratorer
+justerer det faste behov under "Børn". Enkelte uger ændres direkte i ugeplanen (× fjerner behovet, "+ Behov for kørsel"
+tilføjer det). Det er til sygdom, ferie og kampe.
+
+**3. Kan systemet fordele børnene for mig?**
+Gjort (1.2.0). "Fordel automatisk" kan køres for en dag/retning eller hele ugen. Rækkefølge: eget barn i egen forælders bil,
+søskende samles, resten fyldes i den bil, hvor de passer bedst. Antal pladser overskrides aldrig, og børn, der allerede er
+placeret, flyttes aldrig. Mangler der pladser, siger appen, hvor mange der stadig står uden. Appen vælger *børn til biler*,
+ikke chauffører: kørsel er frivillig og tilbydes af forældrene.
+
+**3b. Hvad hvis en chauffør melder afbud?**
+Dokumenteret. Sletter chaufføren sin bil, bliver børnene "mangler plads" igen og kan sættes på en anden bil eller fordeles
+automatisk. Der sendes ingen automatisk besked, se punkt 14.
+
+**4. Har holdet forskellige tider på forskellige dage?**
+Gjort (1.3.0). Holdets indstillinger har en tabel med afleveringstid og hentetid pr. ugedag. En administrator kan ændre tiden
+for en enkelt uge ("Ændr tid (kun denne uge)", markeret med *) og nulstille den igen. Tiderne står ved hver dag og retning,
+i "Mit overblik" og i den kopierede tekst.
+
+**5. Hvad med uger uden træning (ferie) eller en aktivitet, der kun kører nogle uger?**
+Gjort (1.2.0). Holdet kan sættes til bestemte uger, fx `10-12, 15`. Uden valg kører holdet alle uger. I uger uden aktivitet vises
+en besked med genvej til forrige/næste aktive uge, og der kan ikke oprettes biler eller ændres tider.
+
+**6. Skal jeg oprette min bil forfra hver uge?**
+Gjort (1.3.0). "Kopiér mine biler fra forrige uge" opretter dine egne biler igen (samme bil, retning, pladser og note, uden
+børn). Det kopierer kun *dine* biler, så ingen forpligtes af en anden. Dubletter oprettes ikke. Desuden kan man oprette
+aflevering og hentning samme dag i ét trin ("Også hentning samme dag").
+
+**7. Jeg vil bare se, hvad jeg skal i denne uge.**
+Gjort (1.3.0). "Mit overblik" viser mine kørsler (dag, retning, tid, hvem der er med) og for hvert af mine børn, hvem der kører
+dem, med telefonnummer, eller at der mangler plads. Overskriften viser antal kørsler og antal, der mangler.
+
+**8. Vi koordinerer i en beskedgruppe. Kan planen komme dertil?**
+Gjort (1.3.0). "Kopiér som tekst" lægger ugens plan på udklipsholderen (dag, retning, tid, chauffør med nummer, børn, og hvem
+der mangler plads), klar til at blive indsat i en beskedgruppe.
+
+**9. Hvordan holder vi styr på retfærdighed?**
+Delvist. "Kørselsoversigt (alle uger)" viser pr. chauffør antal ture og børn kørt, og pr. barn hvor mange gange det har siddet
+i bil. Appen presser ingen til at køre og fordeler ikke chauffører automatisk.
+
+**10. Kan en bedsteforælder eller en anden hjælper køre?**
+Dokumenteret. Inviter vedkommende som medlem af holdet. Der er bevidst ingen gæstekonti uden login, fordi telefonnumre vises
+for holdets medlemmer.
+
+**11. Kan jeg få planen i min kalender eller en påmindelse på mail?**
+Bevidst fravalgt i 1.3.0. Kalenderabonnement (iCal) og påmindelser kræver en planlagt baggrundsopgave og
+afmeldingshåndtering. De er gode kandidater til en senere version.
+
+## B. Spørgsmål fra en rutineret udvikler
+
+**1. Kan to forældre tage den sidste plads samtidig?**
+Det kunne de. Kontrollen læste først og skrev bagefter uden lås, så to samtidige forespørgsler kunne overfylde en bil. En test
+med ti samtidige forespørgsler mod en bil med to pladser fejlede uden rettelsen. Rettet (1.3.0): alle skrivende forespørgsler
+tager skrivelåsen (`BEGIN IMMEDIATE`) før kontrollen. Testen kører nu altid.
+
+**2. Hvordan lukker containeren ned?**
+Python som PID 1 ignorerer SIGTERM, så `docker stop` ventede 10 sekunder og dræbte processen. Rettet (1.3.0): SIGTERM og
+SIGINT lukker serveren pænt, så igangværende forespørgsler afsluttes.
+
+**3. Hvordan opgraderes databasen?**
+Skemaet oprettes med `CREATE TABLE IF NOT EXISTS`, og nye kolonner tilføjes med `ALTER TABLE`, når de mangler. Opgraderingen
+er idempotent og testet mod en database i det gamle format: data bevares, eksisterende børn får behov for kørsel alle dage
+(én gang), og behov, brugeren senere fjerner, genskabes ikke ved næste start. Der er ikke en nedgraderingsvej. Tag backup, før du
+opdaterer til en ny større version.
+
+**3b. Hvordan gendanner jeg en backup?**
+Dokumenteret. Appen gemmer en backup pr. døgn (de seneste 14) i `/data/backups`. Stop containeren, kopiér den ønskede fil til
+`/data/samkorsel.db`, og start igen.
+
+**4. Hvad sker der med tidszoner og uger?**
+Ugenøgler (`ÅÅÅÅ-Wuu`, ISO 8601) beregnes i browseren. Serveren gemmer kun nøglerne og er derfor uafhængig af serverens tidszone.
+Tidspunkter gemmes som lokal tid (`tt:mm`) uden tidszone, fordi de gælder et sted i Danmark. Uge 53 er understøttet.
+
+**5. Hvad stoler appen på bag Cloudflare Tunnel eller en proxy?**
+Kun hvis det er slået til: `TRUST_CLOUDFLARE=1` (CF-Connecting-IP, https) eller `TRUST_PROXY=1` (X-Forwarded-*). Det er kun
+sikkert, når appen ikke kan nås direkte fra internettet. Se `docs/INSTALLATION.md` og `SECURITY.md`.
+
+**6. Skalerer det?**
+Én proces, SQLite i WAL-tilstand og skrivelås pr. skrivende forespørgsel. Det er valgt for enkelhedens skyld og er beregnet til nogle få hold med op til nogle hundrede brugere. Det er ikke lastmålt. Forsøgsbegrænsningen ligger i hukommelsen, så der skal være én instans (ikke flere replikaer).
+
+**7. Hvordan er det testet?**
+31 automatiske API-tests (rettigheder, hold-isolation, kapacitet, samtidighed, behov, aktive uger, tider, fordeling,
+kopiering af uger, databaseopgradering), lint, kodeanalyse og hemmelighedsscan i CI. Brugerfladen er afprøvet manuelt i en
+rigtig browser (uge-/holdskift, behov, fordeling, aktive uger, tider, kopiering), men der er **ingen automatiske
+browsertests** i CI endnu. Det er en kendt mangel. Docker-imaget og releaseflowet bygges først af GitHub Actions.
+
+**8. Er API'et stabilt?**
+Nej: det er et internt API til appens egen brugerflade og er ikke versioneret. Ændringer står i `CHANGELOG.md`.
+
+**9. Hvordan overvåger jeg den?**
+`/api/healthz` (med version) bruges af Docker-healthcheck. Logs går til stdout. Der er ingen metrics.
+
+**10. Persondata og GDPR**
+Appen gemmer navne på børn og forældre, e-mail og telefonnummer, og kun det, uden CPR-numre eller fotos. Telefonnumre vises kun
+for medlemmer af samme hold. En administrator kan slette brugere, børn og hold, og sletningen følger med til biler og placeringer.
+Der er ikke en selvbetjent "slet min konto" endnu.
+
+**11. Tilgængelighed og mobil**
+Brugerfladen er responsiv og bruger almindelige knapper, formularer og tastaturnavigation (Escape lukker popup). Den er ikke
+gennemgået med skærmlæser.

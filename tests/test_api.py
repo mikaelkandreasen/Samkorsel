@@ -13,6 +13,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -270,6 +271,130 @@ class NeedsTests(unittest.TestCase):
         self.assertEqual(res, {"placed": 2, "missing": 1})
         riders = [c["riders"] for c in self.week(q, t)["cars"] if c["id"] == v1][0]
         self.assertEqual(set(riders), {ids["Ida Nielsen"], ids["Agnes Nielsen"]})  # søskende samlet
+
+
+class TimeTests(unittest.TestCase):
+    """Afleverings- og hentetidspunkter pr. ugedag, med undtagelser for enkelte uger."""
+
+    def setUp(self):
+        server._hits.clear()
+
+    def test_default_times_and_weekly_exceptions(self):
+        admin = admin_client()
+        t = new_team(admin)
+        p, _ = new_user(admin, t)
+        outsider, _ = new_user(admin, new_team(admin))
+        body = {"times": [{"day": 0, "dir": "aflever", "time": "17:00"}, {"day": 0, "dir": "hent", "time": "18:30"},
+                          {"day": 2, "dir": "aflever", "time": "16:45"}]}
+        self.assertEqual(p.code("POST", f"/api/teams/{t}/times", body), 403)
+        self.assertEqual(outsider.code("POST", f"/api/teams/{t}/times", body), 404)
+        self.assertEqual(admin.code("POST", f"/api/teams/{t}/times", {"times": [{"day": 0, "dir": "hent", "time": "25:00"}]}), 400)
+        self.assertEqual(admin.code("POST", f"/api/teams/{t}/times", {"times": [{"day": 9, "dir": "hent", "time": "10:00"}]}), 400)
+        admin.ok("POST", f"/api/teams/{t}/times", body)
+        w = p.ok("GET", f"/api/teams/{t}/week/{WEEK}")
+        got = {(x["day"], x["dir"]): (x["time"], x["custom"]) for x in w["times"]}
+        self.assertEqual(got, {(0, "aflever"): ("17:00", False), (0, "hent"): ("18:30", False), (2, "aflever"): ("16:45", False)})
+        slot = {"week": WEEK, "day": 0, "dir": "aflever"}
+        self.assertEqual(p.code("POST", f"/api/teams/{t}/times/week", {**slot, "time": "15:00"}), 403)
+        admin.ok("POST", f"/api/teams/{t}/times/week", {**slot, "time": "15:15"})
+        w = p.ok("GET", f"/api/teams/{t}/week/{WEEK}")
+        self.assertIn({"day": 0, "dir": "aflever", "time": "15:15", "custom": True}, w["times"])
+        other = p.ok("GET", f"/api/teams/{t}/week/2026-W51")
+        self.assertIn({"day": 0, "dir": "aflever", "time": "17:00", "custom": False}, other["times"])  # kun den ene uge
+        admin.ok("POST", f"/api/teams/{t}/times/week", {**slot, "time": ""})  # nulstil til standard
+        self.assertIn({"day": 0, "dir": "aflever", "time": "17:00", "custom": False}, p.ok("GET", f"/api/teams/{t}/week/{WEEK}")["times"])
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Hold", "days": [2]})  # dage uden for holdets dage vises ikke
+        self.assertEqual({x["day"] for x in p.ok("GET", f"/api/teams/{t}/week/{WEEK}")["times"]}, {2})
+
+    def test_times_not_allowed_in_inactive_week(self):
+        admin = admin_client()
+        t = new_team(admin)
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Hold", "days": [0], "weeks": [{"from": "2026-W50", "to": "2026-W50"}]})
+        self.assertEqual(admin.code("POST", f"/api/teams/{t}/times/week", {"week": "2026-W49", "day": 0, "dir": "hent", "time": "10:00"}), 400)
+        self.assertEqual(admin.code("POST", f"/api/teams/{t}/times/week", {"week": WEEK, "day": 0, "dir": "hent", "time": "10:00"}), 200)
+
+
+class RoutineTests(unittest.TestCase):
+    """Ting en rutineret planlægger/udvikler spørger om: gentagelse, samtidighed, nedlukning."""
+
+    def setUp(self):
+        server._hits.clear()
+
+    def test_copy_week_copies_only_own_cars_without_riders(self):
+        admin = admin_client()
+        t = new_team(admin)
+        admin.ok("POST", f"/api/teams/{t}/children", {"names": "Ida Nielsen"})
+        p, _ = new_user(admin, t)
+        q, _ = new_user(admin, t)
+        vp = p.ok("POST", "/api/vehicles", {"name": "Volvo", "capacity": 3})["id"]
+        vq = q.ok("POST", "/api/vehicles", {"name": "Tesla", "capacity": 4})["id"]
+        kid = p.ok("GET", f"/api/teams/{t}/week/{WEEK}")["children"][0]["id"]
+        for c, v, day in ((p, vp, 0), (p, vp, 1), (q, vq, 0)):
+            car = c.ok("POST", f"/api/teams/{t}/cars", {"week": WEEK, "day": day, "dir": "hent", "vehicle_id": v, "seats": 3, "note": "n"})["id"]
+            if c is p and day == 0:
+                p.ok("POST", f"/api/teams/{t}/cars/{car}/riders", {"child_id": kid})
+        self.assertEqual(p.ok("POST", f"/api/teams/{t}/copy-week", {"from": WEEK, "to": "2026-W51"}), {"copied": 2})
+        self.assertEqual(p.ok("POST", f"/api/teams/{t}/copy-week", {"from": WEEK, "to": "2026-W51"}), {"copied": 0})  # ingen dubletter
+        cars = p.ok("GET", f"/api/teams/{t}/week/2026-W51")["cars"]
+        self.assertEqual(sorted((c["day"], c["note"], c["riders"]) for c in cars), [(0, "n", []), (1, "n", [])])  # kun egne, ingen børn
+        self.assertEqual(p.code("POST", f"/api/teams/{t}/copy-week", {"from": WEEK, "to": WEEK}), 400)
+        outsider, _ = new_user(admin, new_team(admin))
+        self.assertEqual(outsider.code("POST", f"/api/teams/{t}/copy-week", {"from": WEEK, "to": "2026-W51"}), 404)
+
+    def test_concurrent_requests_never_overfill_a_car(self):
+        admin = admin_client()
+        t = new_team(admin)
+        admin.ok("POST", f"/api/teams/{t}/children", {"names": ", ".join(f"Barn{chr(65 + i)} Test" for i in range(10))})
+        p, _ = new_user(admin, t)
+        kids = [c["id"] for c in p.ok("GET", f"/api/teams/{t}/week/{WEEK}")["children"]]
+        vid = p.ok("POST", "/api/vehicles", {"name": "Volvo", "capacity": 8})["id"]
+        car = p.ok("POST", f"/api/teams/{t}/cars", {"week": WEEK, "day": 0, "dir": "hent", "vehicle_id": vid, "seats": 2})["id"]
+        results = []
+
+        def grab(kid):
+            results.append(p.code("POST", f"/api/teams/{t}/cars/{car}/riders", {"child_id": kid}))
+
+        threads = [threading.Thread(target=grab, args=(k,)) for k in kids]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        riders = p.ok("GET", f"/api/teams/{t}/week/{WEEK}")["cars"][0]["riders"]
+        self.assertEqual(len(riders), 2)
+        self.assertEqual(sorted(results).count(200), 2)
+
+
+class MigrationTests(unittest.TestCase):
+    def test_upgrade_from_older_database_keeps_data_and_backfills_needs(self):
+        import sqlite3
+        import tempfile as tf
+        old_dir = Path(tf.mkdtemp(prefix="samkorsel-mig-"))
+        db = old_dir / "samkorsel.db"
+        # en database som version 1.1.x lavede den: uden child_needs, need_overrides, team_times og teams.weeks
+        schema = server.SCHEMA.split("-- Fast ugentligt behov")[0]
+        con = sqlite3.connect(db)
+        con.executescript(schema)
+        con.execute("INSERT INTO teams(id,name) VALUES (1,'Gammelt hold')")
+        con.execute("INSERT INTO children(id,team_id,name) VALUES (1,1,'Ida Nielsen')")
+        con.commit()
+        con.close()
+        saved = (server.DATA_DIR, server.DB_PATH)
+        server.DATA_DIR, server.DB_PATH = old_dir, db
+        try:
+            server.init_db()
+            server.init_db()  # idempotent
+            with closing(sqlite3.connect(db)) as c:
+                self.assertEqual(c.execute("SELECT name FROM teams").fetchone()[0], "Gammelt hold")
+                self.assertEqual(c.execute("SELECT weeks FROM teams").fetchone()[0], "")
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM child_needs WHERE child_id=1").fetchone()[0], 14)
+                c.execute("DELETE FROM child_needs WHERE child_id=1")
+                c.commit()
+            server.init_db()  # må ikke genskabe behov, som brugeren har fjernet
+            with closing(sqlite3.connect(db)) as c:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM child_needs").fetchone()[0], 0)
+        finally:
+            server.DATA_DIR, server.DB_PATH = saved
+            shutil.rmtree(old_dir, ignore_errors=True)
 
 
 class InviteTests(unittest.TestCase):

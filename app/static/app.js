@@ -109,6 +109,9 @@ const isMine = c => c.parents.includes(S.me.id) ? 1 : 0;
 const childOpts = (list, needIds) => [...list].sort((a, b) => ((needIds ? needIds.has(b.id) - needIds.has(a.id) : 0) || isMine(b) - isMine(a)))
   .map(c => `<option value="${c.id}">${esc(c.name)}${needIds && needIds.has(c.id) ? ' (behov)' : ''}${isMine(c) ? ' (mit barn)' : ''}</option>`).join('');
 const canEditChild = c => isTeamAdmin() || isMine(c);
+const timeOf = (day, dir) => ((S.data.times || []).find(x => x.day === day && x.dir === dir) || {});
+const dirName = dir => dir === 'aflever' ? 'aflevering' : 'hentning';
+const timeTxt = (day, dir) => { const t = timeOf(day, dir).time; return t ? ` kl. ${t}` : ''; };
 const wkNum = k => parseInt(k.slice(6), 10), wkYear = k => k.slice(0, 4);
 function fmtRange(r){
   if (r.from === r.to) return `Uge ${wkNum(r.from)} ${wkYear(r.from)}`;
@@ -172,7 +175,8 @@ function slotHTML(day, dir, label){
   const freeSeats = cars.reduce((a, c) => a + c.seats - c.riders.length, 0);
   const usedVeh = new Set(cars.map(c => c.vehicle_id));
   const myFree = S.vehicles.filter(v => !usedVeh.has(v.id));
-  let h = `<section class="slot"><h4>${label}</h4>`;
+  const tm = timeOf(day, dir);
+  let h = `<section class="slot"><h4>${label}${tm.time ? ` <span class="time" title="${tm.custom ? 'Tid kun for denne uge' : 'Holdets standardtid'}">kl. ${esc(tm.time)}${tm.custom ? ' *' : ''}</span>` : ''}</h4>`;
   if (needing.length){
     h += `<div class="need"><div class="needhead"><span><strong>${needing.length}</strong> har behov · ${needing.length - unplaced.length} har plads${unplaced.length ? ` · <span class="warntxt">${unplaced.length} mangler</span>` : ' ✓'}</span>
       ${unplaced.length && freeSeats ? `<button type="button" class="small" data-act="alloc" data-day="${day}" data-dir="${dir}">Fordel automatisk</button>` : ''}</div>`;
@@ -213,8 +217,16 @@ function slotHTML(day, dir, label){
       <label>Bil<select name="vehicle">${myFree.map(v => `<option value="${v.id}" data-cap="${v.capacity}">${esc(v.name)} (${v.capacity} pladser)</option>`).join('')}</select></label>
       <label>Pladser til børn den dag<input name="seats" type="number" min="1" max="${myFree[0].capacity}" value="${myFree[0].capacity}"></label>
       <label>Note (valgfri)<input name="note" maxlength="200" placeholder="fx henter lige efter 15"></label>
+      <label class="check"><input type="checkbox" name="both"> Også ${dir === 'aflever' ? 'hentning' : 'aflevering'} samme dag</label>
       <button class="primary">Opret bil</button></form>`;
-  return h + `</details></section>`;
+  h += `</details>`;
+  if (isTeamAdmin()){
+    const tk = key + '-t';
+    h += `<details class="add" data-key="${tk}"${openKeys.has(tk) ? ' open' : ''}><summary>Ændr tid (kun denne uge)</summary>
+      <form class="inline" data-form="weektime" data-day="${day}" data-dir="${dir}"><input type="time" name="time" value="${esc(tm.time || '')}" required>
+      <button class="primary">Gem</button>${tm.custom ? `<button type="button" data-act="resettime" data-day="${day}" data-dir="${dir}">Nulstil</button>` : ''}</form></details>`;
+  }
+  return h + `</section>`;
 }
 
 function needsForm(c, D){
@@ -265,12 +277,58 @@ function settingsPanel(D){
     <div class="hint">Ugedage med samkørsel</div><div class="chips">` +
     DAYS.map((d, i) => `<label class="check"><input type="checkbox" name="d${i}" ${D.team.days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('') +
     `</div><button class="primary">Gem</button></form>
+    <hr><div class="hint">Tidspunkter for aflevering og hentning (standard for alle uger). Enkelte uger ændres i ugeplanen.</div>
+    <form class="form" data-form="teamtimes"><table><tr><th></th><th>Afleveringstid</th><th>Hentetid</th></tr>` +
+    D.team.days.map(i => `<tr><td>${DAYS[i]}</td>` + ['aflever', 'hent'].map(dir => {
+      const x = (D.time_defaults || []).find(t => t.day === i && t.dir === dir);
+      return `<td><input type="time" name="t${i}-${dir}" value="${x ? esc(x.time) : ''}"></td>`; }).join('') + `</tr>`).join('') +
+    `</table><button class="primary">Gem tider</button></form>
     <hr><div class="hint">Aktive uger: hvilke uger holdet/aktiviteten kører. Uden valg kører holdet alle uger.</div>` +
     (D.team.weeks.length ? `<div class="chips">` + D.team.weeks.map((r, i) =>
       `<span class="chip">${esc(fmtRange(r))}<button type="button" class="x" title="Fjern" data-act="delrange" data-i="${i}">×</button></span>`).join('') + `</div>
       <button type="button" data-act="allweeks">Kør alle uger igen</button>` : `<p class="muted">Holdet kører alle uger.</p>`) +
     `<form class="row" data-form="addweeks"><label>År<input name="year" type="number" min="2000" max="2100" value="${wkYear(S.week)}" required></label>
       <label>Uger (fx 10-12, 15)<input name="weeks" placeholder="10-12, 15" required></label><button class="primary">Tilføj uger</button></form></details>`;
+}
+
+function myOverview(D){
+  const me = S.me.id, byId = Object.fromEntries(D.children.map(c => [c.id, c]));
+  const order = (a, b) => a.day - b.day || (a.dir < b.dir ? -1 : 1);
+  const drive = D.cars.filter(c => c.user_id === me).sort(order);
+  const kids = D.children.filter(isMine);
+  let h = '';
+  const rideKeys = new Set(D.cars.flatMap(c => c.riders.map(r => `${r}-${c.day}-${c.dir}`)));
+  const missingMine = D.needs.filter(n => byId[n.child_id] && isMine(byId[n.child_id]) && !rideKeys.has(`${n.child_id}-${n.day}-${n.dir}`)).length;
+  if (drive.length) h += `<h3>Jeg kører</h3><ul class="mylist">` + drive.map(c =>
+    `<li><strong>${DAYS[c.day]} ${dirName(c.dir)}</strong>${esc(timeTxt(c.day, c.dir))} · ${c.riders.length}/${c.seats} børn${c.riders.length ? ': ' + esc(c.riders.map(r => (byId[r] || {}).name || '?').join(', ')) : ''}</li>`).join('') + `</ul>`;
+  const rows = kids.map(k => {
+    const mine = D.needs.filter(n => n.child_id === k.id).sort(order);
+    if (!mine.length) return '';
+    return `<li><strong>${childBtn(k, 'chipname')}</strong><ul class="mylist">` + mine.map(n => {
+      const car = D.cars.find(c => c.day === n.day && c.dir === n.dir && c.riders.includes(k.id));
+      return `<li>${DAYS[n.day]} ${dirName(n.dir)}${esc(timeTxt(n.day, n.dir))}: ` + (car ? `${esc(car.driver)} · ${phoneLink(car.phone)}` : '<span class="warntxt">mangler plads</span>') + `</li>`;
+    }).join('') + `</ul></li>`;
+  }).join('');
+  if (rows) h += `<h3>Mine børn</h3><ul class="mylist">${rows}</ul>`;
+  return h ? `<details class="panel myview" data-key="p-my"${openKeys.has('p-my') ? ' open' : ''}><summary>Mit overblik · ${drive.length} ${drive.length === 1 ? 'kørsel' : 'kørsler'}${missingMine ? ` · <span class="warntxt">${missingMine} mangler plads</span>` : ''}</summary>${h}</details>` : '';
+}
+function weekText(){
+  const D = S.data, byId = Object.fromEntries(D.children.map(c => [c.id, c]));
+  const lines = [`${D.team.name} – uge ${wkNum(S.week)} (${fmtDay(weekMonday(S.week))} – ${fmtDay(dayDate(S.week, 6))} ${dayDate(S.week, 6).getUTCFullYear()})`];
+  for (const i of D.team.days){
+    const part = [];
+    for (const [dir] of DIRS){
+      const cars = D.cars.filter(c => c.day === i && c.dir === dir);
+      const need = D.needs.filter(n => n.day === i && n.dir === dir).map(n => byId[n.child_id]).filter(Boolean);
+      if (!cars.length && !need.length) continue;
+      part.push(`  ${dirName(dir)[0].toUpperCase() + dirName(dir).slice(1)}${timeTxt(i, dir)}`);
+      for (const c of cars) part.push(`   • ${c.driver}${c.phone ? ' (' + fmtPhone(c.phone) + ')' : ''}: ${c.riders.map(r => (byId[r] || {}).name || '?').join(', ') || 'ingen børn endnu'} [${c.riders.length}/${c.seats}]`);
+      const riding = new Set(cars.flatMap(c => c.riders)), miss = need.filter(c => !riding.has(c.id));
+      if (miss.length) part.push(`   ⚠ Mangler plads: ${miss.map(c => c.name).join(', ')}`);
+    }
+    if (part.length) lines.push('', `${DAYS[i]} ${fmtDay(dayDate(S.week, i))}`, ...part);
+  }
+  return lines.join('\n');
 }
 
 function teamHTML(){
@@ -290,8 +348,11 @@ function teamHTML(){
   }
   const rideKey = new Set(D.cars.flatMap(c => c.riders.map(r => `${r}-${c.day}-${c.dir}`)));
   const total = D.needs.length, got = D.needs.filter(n => rideKey.has(`${n.child_id}-${n.day}-${n.dir}`)).length;
-  let h = total ? `<div class="summary"><span><strong>${total}</strong> behov for kørsel i ugen · ${got} har plads${total > got ? ` · <span class="warntxt">${total - got} mangler</span>` : ' ✓'}</span>
-    ${total > got && D.cars.length ? `<button type="button" class="primary small" data-act="allocweek">Fordel automatisk</button>` : ''}</div>` : '';
+  let h = myOverview(D);
+  h += `<div class="summary"><span>${total ? `<strong>${total}</strong> behov for kørsel i ugen · ${got} har plads${total > got ? ` · <span class="warntxt">${total - got} mangler</span>` : ' ✓'}` : 'Ingen børn har behov for kørsel i denne uge'}</span>
+    <span class="btns">${total > got && D.cars.length ? `<button type="button" class="primary small" data-act="allocweek">Fordel automatisk</button>` : ''}
+    <button type="button" class="small" data-act="copyprev" title="Opretter dine biler fra sidste uge igen (uden børn)">Kopiér mine biler fra forrige uge</button>
+    <button type="button" class="small" data-act="copyweek" title="Kopiér ugens plan som tekst til fx en beskedgruppe">Kopiér som tekst</button></span></div>`;
   h += `<div class="grid">` + D.team.days.map(i => `<div class="day${S.week === todayKey && i === todayIdx ? ' today' : ''}">
     <h3>${DAYS[i]}<small>${fmtDay(dayDate(S.week, i))}</small></h3>${DIRS.map(([dir, label]) => slotHTML(i, dir, label)).join('')}</div>`).join('') + `</div>`;
   h += `<div class="panels">${childrenPanel(D)}${membersPanel(D)}${statsPanel()}${isTeamAdmin() ? settingsPanel(D) : ''}</div>`;
@@ -415,6 +476,12 @@ document.addEventListener('click', e => {
     case 'alloc': return act(async () => allocMsg(await api('POST', `/api/teams/${t}/allocate`, {week: S.week, day: +d.day, dir: d.dir})));
     case 'allocweek': return act(async () => allocMsg(await api('POST', `/api/teams/${t}/allocate`, {week: S.week})));
     case 'noneed': return act(() => api('POST', `/api/teams/${t}/needs`, {child_id: +d.child, week: S.week, day: +d.day, dir: d.dir, needed: false}));
+    case 'copyweek': return navigator.clipboard.writeText(weekText()).then(() => toast('Ugens plan er kopieret – indsæt den fx i jeres beskedgruppe', true), () => toast('Kunne ikke kopiere'));
+    case 'copyprev': return act(async () => {
+      const r = await api('POST', `/api/teams/${t}/copy-week`, {from: shiftWeek(S.week, -1), to: S.week});
+      toast(r.copied ? `${r.copied} bil${r.copied > 1 ? 'er' : ''} kopieret fra forrige uge` : 'Ingen biler at kopiere fra forrige uge', !!r.copied);
+    });
+    case 'resettime': return act(() => api('POST', `/api/teams/${t}/times/week`, {week: S.week, day: +d.day, dir: d.dir, time: ''}), 'Tid nulstillet');
     case 'gowk': S.week = d.week; return act(() => Promise.resolve());
     case 'addthisweek': return saveWeeks([...S.data.team.weeks, {from: S.week, to: S.week}]);
     case 'delrange': return saveWeeks(S.data.team.weeks.filter((_, i) => i !== +d.i));
@@ -474,12 +541,18 @@ document.addEventListener('submit', async e => {
       return render();
     case 'addrider': return act(() => api('POST', `/api/teams/${t}/cars/${d.car}/riders`, {child_id: v.child}));
     case 'addcar': openKeys.delete(`s${d.day}-${d.dir}`);
-      return act(() => api('POST', `/api/teams/${t}/cars`, {week: S.week, day: +d.day, dir: d.dir, vehicle_id: v.vehicle, seats: v.seats, note: v.note}));
+      return act(async () => {
+        await api('POST', `/api/teams/${t}/cars`, {week: S.week, day: +d.day, dir: d.dir, vehicle_id: v.vehicle, seats: v.seats, note: v.note});
+        if ('both' in v) await api('POST', `/api/teams/${t}/cars`, {week: S.week, day: +d.day, dir: d.dir === 'aflever' ? 'hent' : 'aflever', vehicle_id: v.vehicle, seats: v.seats, note: v.note});
+      });
     case 'editcar': return act(() => api('POST', `/api/teams/${t}/cars`, {week: S.week, day: +d.day, dir: d.dir, vehicle_id: d.vehicle, seats: v.seats, note: d.note}), 'Gemt');
     case 'mychildren': return act(() => api('POST', `/api/teams/${t}/mychildren`,
       {child_ids: Object.keys(v).filter(k => k[0] === 'c').map(k => +k.slice(1))}), 'Gemt');
     case 'childneeds': return act(() => api('POST', `/api/teams/${t}/children/${d.child}/needs`, {slots: Object.keys(v)
       .filter(k => /^n\d-(aflever|hent)$/.test(k)).map(k => ({day: +k[1], dir: k.slice(3)}))}), 'Gemt');
+    case 'teamtimes': return act(() => api('POST', `/api/teams/${t}/times`, {times: Object.keys(v)
+      .filter(k => /^t\d-(aflever|hent)$/.test(k) && v[k]).map(k => ({day: +k[1], dir: k.slice(3), time: v[k]}))}), 'Tider gemt');
+    case 'weektime': return act(() => api('POST', `/api/teams/${t}/times/week`, {week: S.week, day: +d.day, dir: d.dir, time: v.time}), 'Tid gemt');
     case 'addneed': return act(() => api('POST', `/api/teams/${t}/needs`, {child_id: +v.child, week: S.week, day: +d.day, dir: d.dir, needed: true}));
     case 'addweeks': {
       let add;

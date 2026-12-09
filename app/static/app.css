@@ -107,3 +107,10 @@ button.chip.chipname{padding:.05rem .6rem}
 button.small{padding:.15rem .55rem;font-size:.85rem}
 .panel table td input[type=checkbox]{margin:0}
 .panel hr{border:0;border-top:1px dashed var(--line);margin:.8rem 0}
+.time{font-weight:600;color:var(--accent);text-transform:none;letter-spacing:0;font-size:.85rem}
+.summary .btns{display:flex;flex-wrap:wrap;gap:.4rem}
+.myview{margin-bottom:1rem}
+.mylist{list-style:none;margin:.2rem 0 .6rem;padding:0;display:grid;gap:.25rem;font-size:.92rem}
+.mylist .mylist{margin:.15rem 0 .4rem .9rem}
+.myview h3{margin:.4rem 0 .1rem;font-size:.85rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+input[type=time]{min-width:7rem}

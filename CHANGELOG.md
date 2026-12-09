@@ -5,6 +5,22 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-09
+
+### Tilføjet
+- Afleverings- og hentetider pr. ugedag for holdet, med mulighed for at ændre tiden for en enkelt uge. Tiderne vises i ugeplanen.
+- "Mit overblik": mine kørsler og mine børns kørsel med tider, chauffør og telefonnummer.
+- "Kopiér som tekst": ugens plan på udklipsholderen til en beskedgruppe.
+- "Kopiér mine biler fra forrige uge" og "Også hentning/aflevering samme dag" ved oprettelse af bil.
+- `docs/DESIGNBESLUTNINGER.md`: spørgsmål og svar fra planlægger og udvikler, med hvad der er gjort og fravalgt.
+
+### Rettet
+- Samtidige forespørgsler kunne overfylde en bil. Skrivende forespørgsler tager nu skrivelåsen, før der kontrolleres.
+- `docker stop` ventede på timeout, fordi SIGTERM blev ignoreret. Serveren lukker nu pænt ned.
+
+### Tests
+- Tests for tider, kopiering af uger, samtidighed og opgradering af en gammel database.
+
 ## [1.2.0] - 2026-12-09
 
 ### Tilføjet

@@ -5,7 +5,7 @@ forældre opretter deres biler, tilbyder pladser pr. dag og sætter børn med �
 
 - Ingen tredjepartsafhængigheder: kun Python-standardbiblioteket og SQLite
 - Kører i Docker, data i én SQLite-fil med automatisk backup
-- Dansk brugerflade · [MIT-licens](LICENSE) · [Changelog](CHANGELOG.md)
+- Dansk brugerflade · [MIT-licens](LICENSE) · [Changelog](CHANGELOG.md) · [Designbeslutninger](docs/DESIGNBESLUTNINGER.md)
 
 ## Funktioner
 
@@ -26,6 +26,11 @@ faste behov under "Børn", og enkelte uger i ugeplanen (×, "+ Behov for kørsel
 der har behov, hvem der har plads, og hvem der mangler. Forældre og chauffører sætter børn på en bil, eller man trykker
 **Fordel automatisk** (for en dag/retning eller hele ugen). Fordelingen sætter først børn i deres egen forælders bil, samler
 søskende, respekterer antal pladser og flytter aldrig børn, der allerede er placeret.
+
+**Tidspunkter og overblik**
+Holdets indstillinger har afleveringstid og hentetid pr. ugedag, som en administrator kan ændre for en enkelt uge. "Mit overblik"
+samler mine kørsler og mine børns kørsel (med chaufførens nummer). "Kopiér som tekst" lægger ugens plan på udklipsholderen til en
+beskedgruppe, og "Kopiér mine biler fra forrige uge" gentager dine biler.
 
 **Aktive uger**
 Et hold/en aktivitet kan sættes til bestemte uger (fx "10-12, 15") i holdets indstillinger. Uden valg kører holdet alle uger.
