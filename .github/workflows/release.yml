@@ -46,7 +46,7 @@ jobs:
             type=raw,value=${{ steps.v.outputs.version }}
             type=raw,value=${{ steps.v.outputs.minor }}
             type=raw,value=latest
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           push: true
