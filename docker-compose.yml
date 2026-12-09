@@ -1,0 +1,14 @@
+services:
+  samkorsel:
+    build: .
+    container_name: samkorsel
+    restart: unless-stopped
+    ports:
+      - "8085:8080"   # skift venstre side, hvis porten er optaget
+    environment:
+      TZ: Europe/Copenhagen
+    volumes:
+      - samkorsel-data:/data
+
+volumes:
+  samkorsel-data:
