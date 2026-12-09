@@ -41,6 +41,8 @@ PORT = int(env("PORT", "8080"))
 BASE_URL = env("BASE_URL", "http://localhost:8080").rstrip("/")
 TRUST_PROXY = env("TRUST_PROXY", "0") == "1"
 COOKIE_SECURE = env("COOKIE_SECURE", "0") == "1"
+# Kun når appen KUN kan nås via Cloudflare Tunnel (cloudflared): stol på Cloudflares headere
+TRUST_CLOUDFLARE = env("TRUST_CLOUDFLARE", "0") == "1"
 ADMIN_EMAIL = env("ADMIN_EMAIL").strip().lower()
 ADMIN_PASSWORD = env("ADMIN_PASSWORD")
 SMTP_HOST = env("SMTP_HOST")
@@ -254,10 +256,13 @@ class Ctx:
     def __init__(self, handler, conn, body):
         self.h, self.conn, self.body, self.user = handler, conn, body, None
         self.cookies = []
-        self.secure = COOKIE_SECURE or (
-            TRUST_PROXY and handler.headers.get("X-Forwarded-Proto", "").lower() == "https")
-        if TRUST_PROXY and handler.headers.get("X-Forwarded-For"):
-            self.ip = handler.headers["X-Forwarded-For"].split(",")[-1].strip()  # det proxyen selv tilføjede
+        hdr = handler.headers
+        self.secure = COOKIE_SECURE or TRUST_CLOUDFLARE or (
+            TRUST_PROXY and hdr.get("X-Forwarded-Proto", "").lower() == "https")
+        if TRUST_CLOUDFLARE and hdr.get("CF-Connecting-IP"):
+            self.ip = hdr["CF-Connecting-IP"].strip()  # den rigtige besøgende, sat af Cloudflare
+        elif TRUST_PROXY and hdr.get("X-Forwarded-For"):
+            self.ip = hdr["X-Forwarded-For"].split(",")[-1].strip()  # det proxyen selv tilføjede
         else:
             self.ip = handler.client_address[0]
 

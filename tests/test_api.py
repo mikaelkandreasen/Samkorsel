@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TMP = tempfile.mkdtemp(prefix="samkorsel-test-")
 ADMIN_EMAIL, ADMIN_PW = "admin@example.com", "test-admin-password"  # kun til tests
 os.environ.update(DATA_DIR=TMP, BASE_URL="http://test.invalid", ADMIN_EMAIL=ADMIN_EMAIL, ADMIN_PASSWORD=ADMIN_PW)
-for key in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "TRUST_PROXY", "COOKIE_SECURE"):
+for key in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD", "TRUST_PROXY", "COOKIE_SECURE", "TRUST_CLOUDFLARE"):
     os.environ.pop(key, None)
 sys.path.insert(0, str(ROOT / "app"))
 import server  # noqa: E402  (skal importeres efter miljøvariablerne er sat)
@@ -125,6 +125,43 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(c.code("POST", "/api/password", {"current": "nej", "new": "nyt-password-123"}), 400)
         self.assertEqual(c.code("POST", "/api/password", {"current": "test-password-1", "new": "kort"}), 400)
         c.ok("POST", "/api/password", {"current": "test-password-1", "new": "nyt-password-123"})
+
+
+class CloudflareTests(unittest.TestCase):
+    """Bag Cloudflare Tunnel: den besøgendes IP kommer fra CF-Connecting-IP, og cookien er Secure."""
+
+    def setUp(self):
+        server._hits.clear()
+        self.old = server.TRUST_CLOUDFLARE
+
+    def tearDown(self):
+        server.TRUST_CLOUDFLARE = self.old
+
+    def login(self, headers):
+        body = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PW}).encode()
+        h = {"Content-Type": "application/json", "X-Requested-With": "sk", **headers}
+        req = urllib.request.Request(BASE + "/api/login", data=body, headers=h, method="POST")  # noqa: S310
+        with urllib.request.urlopen(req) as resp:  # noqa: S310 – kun localhost
+            return resp.headers.get_all("Set-Cookie") or []
+
+    def test_ignored_unless_enabled(self):
+        server.TRUST_CLOUDFLARE = False
+        cookies = self.login({"CF-Connecting-IP": "203.0.113.9"})
+        self.assertFalse(any("Secure" in c for c in cookies))
+        self.assertNotIn(("ip", "203.0.113.9"), server._hits)
+
+    def test_uses_visitor_ip_and_secure_cookie(self):
+        server.TRUST_CLOUDFLARE = True
+        cookies = self.login({"CF-Connecting-IP": "203.0.113.9"})
+        self.assertTrue(any("Secure" in c for c in cookies))
+        # en mislykket login registreres på den besøgendes IP, ikke på tunnelens
+        req = urllib.request.Request(  # noqa: S310
+            BASE + "/api/login", method="POST",
+            data=json.dumps({"email": "x@example.com", "password": "y"}).encode(),
+            headers={"Content-Type": "application/json", "X-Requested-With": "sk", "CF-Connecting-IP": "203.0.113.9"})
+        with self.assertRaises(urllib.error.HTTPError):
+            urllib.request.urlopen(req)  # noqa: S310
+        self.assertIn(("ip", "203.0.113.9"), server._hits)
 
 
 class InviteTests(unittest.TestCase):

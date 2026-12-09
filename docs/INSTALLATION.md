@@ -1,0 +1,123 @@
+# Installation med Dockhand og Cloudflare Tunnel
+
+Denne vejledning bruger eksempeladressen `samkorsel.example.com` og serveradressen `<server-ip>`. Erstat dem med dine egne.
+Menunavne i Dockhand og Cloudflare kan afvige lidt mellem versioner.
+
+## Overblik
+
+1. Gør mail klar (valgfrit, men anbefalet): Brevo eller anden SMTP-udbyder.
+2. Tilføj repoet i Dockhand og opret en stack fra Git.
+3. Sæt miljøvariabler og deploy.
+4. Opret administratoren via linket i loggen.
+5. Kobl Cloudflare Tunnel på, så siden kan nås på internettet uden åbne porte.
+
+## 1. Mail (Brevo)
+
+1. Brevo: **Settings → SMTP & API → SMTP**. Notér **Login** og opret en **SMTP-nøgle** (ikke en API-nøgle).
+2. Godkend dit domæne eller som minimum afsenderadressen under **Senders, domains & dedicated IPs**.
+
+Uden mail virker appen stadig: administratoren ser invitationslinket i appen og sender det selv.
+
+## 2. Vælg compose-fil
+
+| Fil | Bruges når |
+|---|---|
+| `docker-compose.image.yml` | **Anbefalet i Dockhand.** Henter et færdigt image fra GitHub. Der bygges intet på serveren. |
+| `docker-compose.yml` | Serveren bygger imaget selv fra `Dockerfile`. |
+
+### Fejlen `mkdir /root/.docker: read-only file system`
+
+Fejlen opstår, når Dockhand forsøger at bygge et image (`Image … Building`), og dens egen container har en skrivebeskyttet `/root/.docker`. Det er et forhold ved Dockhand-containeren og ikke ved appen. To løsninger:
+
+- **Brug `docker-compose.image.yml`** (se ovenfor). Så er der ikke noget build. Det kræver, at imaget findes på GitHub. Det udgives automatisk, når en version tagges (`v1.1.0` osv.), og pakken `ghcr.io/<ejer>/samkorsel` skal sættes til **Public** under pakkens indstillinger på GitHub (**Package settings → Change visibility**), ellers skal Dockhand have login til `ghcr.io`.
+- **Eller giv Dockhand en skrivbar Docker-konfigurationsmappe.** Tilføj i Dockhands egen compose-fil fx `environment: DOCKER_CONFIG=/tmp/.docker` (og genstart Dockhand), eller monter en skrivbar mappe på `/root/.docker`.
+
+## 3. Tilføj repoet og opret stacken i Dockhand
+
+1. Vælg det miljø (den Docker-host), appen skal køre på.
+2. **Git → Repositories → Add Repository**: URL `https://github.com/<ejer>/Samkorsel.git`, branch `main`, ingen credentials (offentligt repo).
+3. Opret en ny **stack fra Git**, navn `samkorsel`, vælg repoet og **compose-sti `docker-compose.image.yml`**.
+4. Sæt miljøvariabler (der ligger bevidst ingen `.env` i repoet):
+
+```
+HOST_PORT=666
+BASE_URL=https://samkorsel.example.com
+TRUST_CLOUDFLARE=1
+TZ=Europe/Copenhagen
+ADMIN_EMAIL=din@mail.dk
+ADMIN_PASSWORD=
+SAMKORSEL_VERSION=latest
+SMTP_HOST=smtp-relay.brevo.com
+SMTP_PORT=587
+SMTP_SECURITY=starttls
+SMTP_USER=<Login fra Brevo>
+SMTP_PASSWORD=<SMTP-nøglen>
+SMTP_FROM=Samkørsel <samkorsel@example.com>
+```
+
+Lad `ADMIN_PASSWORD` stå **tom**, så udskrives et engangslink i containerens log. Pin gerne `SAMKORSEL_VERSION` til en bestemt version (fx `1.1.0`) i stedet for `latest`.
+
+5. **Deploy.** Containeren skal blive *running* og efter lidt tid *healthy*.
+6. Test på lokalnettet: `http://<server-ip>:666/api/healthz` skal svare `{"ok": true, "version": "…"}`.
+
+## 4. Opret administratoren
+
+1. Åbn containerens log og kopiér linket `…/#invite=…`.
+2. Før Cloudflare er sat op: erstat starten med `http://<server-ip>:666`, så det virker på lokalnettet.
+3. Vælg navn, telefonnummer og adgangskode.
+4. Er linket udløbet: `docker exec samkorsel python server.py --reset-link din@mail.dk`.
+
+## 5. Cloudflare Tunnel
+
+Med en tunnel åbner du **ingen porte** i routeren, og du skal ikke bruge en egen reverse proxy. Cloudflare sørger for https og certifikat.
+
+Vælg én af to veje:
+
+### A. Du har allerede en cloudflared-tunnel
+
+1. Cloudflare **Zero Trust → Networks → Tunnels →** din tunnel **→ Public Hostname → Add**.
+2. Hostname `samkorsel.example.com`, service **HTTP**, URL `<server-ip>:666` (eller `localhost:666`, hvis cloudflared kører på samme maskine).
+3. DNS-posten oprettes automatisk af Cloudflare.
+
+### B. Tunnel som en del af stacken
+
+1. Opret en tunnel i Zero Trust (**Create a tunnel → Cloudflared → Docker**) og kopiér **token**.
+2. Tilføj variablerne i Dockhand: `COMPOSE_PROFILES=tunnel`, `CLOUDFLARE_TUNNEL_TOKEN=<token>` og gerne `HOST_BIND=127.0.0.1`.
+3. I tunnelens **Public Hostname**: hostname `samkorsel.example.com`, service **HTTP**, URL `samkorsel:8080`.
+4. Deploy stacken igen.
+
+### Vigtigt om sikkerhed
+
+- `TRUST_CLOUDFLARE=1` får appen til at stole på Cloudflares headere (`CF-Connecting-IP`) og til at regne forbindelsen for https. Det er kun sikkert, når appen **ikke** kan nås direkte fra internettet. **Videresend aldrig port 666 fra routeren.**
+- `BASE_URL` skal være den præcise https-adresse, brugerne bruger, ellers peger invitationslinks forkert, og login afvises.
+- Vil du have ekstra beskyttelse, kan du lægge Cloudflare Access foran `/` (men ikke foran invitationslinks, hvis forældrene ikke har en Cloudflare-identitet).
+
+## 6. Tag den i brug
+
+1. **Administration → Hold:** opret fx et hold. Du bliver holdadministrator.
+2. Tilføj børnene med fornavn og efternavn.
+3. Invitér forældrene under **Medlemmer**. Står der "mail ikke sat op", er SMTP-variablerne forkerte, og linket kan kopieres manuelt.
+4. Hver forælder opretter sin bil under **Konto & biler** og tilbyder pladser i ugeplanen.
+
+## Opdatering
+
+- **Image-stack:** sæt `SAMKORSEL_VERSION` til den nye version (eller brug `latest`), og tryk **Deploy** med pull af nyt image.
+- **Build-stack:** synkronisér repoet og deploy. Versionen vises nederst i appen.
+- Data ligger i volumen `samkorsel-data` og bevares.
+
+## Backup
+
+Appen tager en backup pr. døgn og gemmer de seneste 14 i `/data/backups`. Kopiér dem væk fra maskinen jævnligt:
+`docker cp samkorsel:/data/backups ./samkorsel-backup`
+
+## Fejlsøgning
+
+| Symptom | Årsag og løsning |
+|---|---|
+| `mkdir /root/.docker: read-only file system` | Se afsnit 2. Brug `docker-compose.image.yml`. |
+| `pull access denied` / `unauthorized` ved image | Pakken på GitHub er ikke offentlig. Gør den offentlig, eller giv Dockhand login til `ghcr.io`. |
+| Invitationslink peger på `localhost` | `BASE_URL` mangler. |
+| "Ugyldig oprindelse" ved login | `BASE_URL` passer ikke til adressen i browseren. |
+| Cloudflare viser fejl 502 | Tunnelens service-URL er forkert, eller containeren kører ikke. Tjek `samkorsel:8080` (indbygget tunnel) eller `<server-ip>:666`. |
+| Ingen mails | Tjek `SMTP_USER`/`SMTP_PASSWORD` (SMTP-nøgle) og verificeret afsender. |
+| Mistet adgang | `--reset-link` (se afsnit 4). |

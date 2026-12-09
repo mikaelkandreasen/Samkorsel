@@ -1,0 +1,43 @@
+# Samkørsel (færdigt image fra GitHub – ingen build på serveren). Alle indstillinger sættes via miljøvariabler (se .env.example og README.md).
+services:
+  samkorsel:
+    # Kræver at pakken ghcr.io/mikaelkandreasen/samkorsel er offentlig (eller at Dockhand har login til ghcr.io)
+    image: ${SAMKORSEL_IMAGE:-ghcr.io/mikaelkandreasen/samkorsel}:${SAMKORSEL_VERSION:-latest}
+    container_name: samkorsel
+    restart: unless-stopped
+    ports:
+      - "${HOST_BIND:-0.0.0.0}:${HOST_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-Europe/Copenhagen}
+      BASE_URL: ${BASE_URL:-http://localhost:8080}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+      # Sæt til 1 KUN når appen udelukkende kan nås via Cloudflare Tunnel (se docs/INSTALLATION.md)
+      TRUST_CLOUDFLARE: ${TRUST_CLOUDFLARE:-0}
+      # Første opstart (tom database): opretter administratoren.
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # Mail (valgfrit – uden SMTP_USER/SMTP_PASSWORD vises invitationslinks i appen i stedet)
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+    volumes:
+      - samkorsel-data:/data
+
+  # Valgfri Cloudflare Tunnel i samme stack. Aktiveres med COMPOSE_PROFILES=tunnel og CLOUDFLARE_TUNNEL_TOKEN.
+  # I Cloudflare Zero Trust peger "Public hostname" på http://samkorsel:8080
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    container_name: samkorsel-cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - samkorsel
+
+volumes:
+  samkorsel-data:

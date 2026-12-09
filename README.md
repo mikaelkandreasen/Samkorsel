@@ -46,6 +46,7 @@ Alt styres med miljøvariabler (se `.env.example`):
 | `HOST_PORT` | `8080` | Port på værten (compose) |
 | `BASE_URL` | `http://localhost:8080` | Offentlig adresse, bruges i invitationslinks |
 | `TRUST_PROXY` | `0` | `1` hvis al trafik går via en reverse proxy (se nedenfor) |
+| `TRUST_CLOUDFLARE` | `0` | `1` hvis al trafik går via Cloudflare Tunnel (se nedenfor) |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | – | Opretter administratoren ved første start |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | – | Mail til invitationer (valgfrit) |
 | `BACKUP_KEEP` | `14` | Antal daglige backups, der gemmes |
@@ -57,6 +58,10 @@ Alt styres med miljøvariabler (se `.env.example`):
 Kør appen bag en proxy med TLS (Nginx Proxy Manager, Caddy, Traefik …), der videresender til containerens port og sender
 `Host`, `X-Forwarded-For` og `X-Forwarded-Proto`. Sæt så `BASE_URL=https://dit.domæne` og `TRUST_PROXY=1`.
 Containerens port må **ikke** være direkte tilgængelig fra internettet, da `TRUST_PROXY=1` får appen til at stole på proxyens headere.
+
+### Bag Cloudflare Tunnel (cloudflared)
+
+Brug `TRUST_CLOUDFLARE=1` og `BASE_URL=https://dit.domæne`, når al trafik går gennem en Cloudflare Tunnel. Appen bruger så `CF-Connecting-IP` som besøgendes adresse og sætter sikre cookies. Port må ikke videresendes fra internettet. Se [docs/INSTALLATION.md](docs/INSTALLATION.md) for en komplet vejledning til Dockhand med færdigt image (`docker-compose.image.yml`) og tunnel.
 
 ### Mail (eksempel: Brevo)
 
