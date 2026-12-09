@@ -101,4 +101,4 @@ og vises nederst i appen. Udgivelser tagges `vX.Y.Z`, hvorefter GitHub Actions b
 
 ## Licens
 
-[MIT](LICENSE) © 2026 Mikael Kældsø Andreasen
+[MIT](LICENSE) © 2026 DIY_Solutions_By_Mikael
