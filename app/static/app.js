@@ -1,0 +1,401 @@
+'use strict';
+const DAYS = ['Mandag','Tirsdag','Onsdag','Torsdag','Fredag','Lørdag','Søndag'];
+const DIRS = [['aflever','Kan aflevere'],['hent','Kan hente']];
+const MONTHS = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+// ---------- uge-matematik (ISO 8601) ----------
+function isoWeekKey(d){
+  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  const day = t.getUTCDay() || 7;
+  t.setUTCDate(t.getUTCDate() + 4 - day);
+  const y = t.getUTCFullYear();
+  const w = Math.ceil(((t - Date.UTC(y,0,1)) / 864e5 + 1) / 7);
+  return y + '-W' + String(w).padStart(2,'0');
+}
+function weekMonday(key){
+  const [y,w] = key.split('-W').map(Number);
+  const jan4 = new Date(Date.UTC(y,0,4));
+  const day = jan4.getUTCDay() || 7;
+  const mon = new Date(jan4);
+  mon.setUTCDate(jan4.getUTCDate() - day + 1 + (w-1)*7);
+  return mon;
+}
+function shiftWeek(key, n){
+  const m = weekMonday(key);
+  m.setUTCDate(m.getUTCDate() + 7*n);
+  return isoWeekKey(new Date(m.getUTCFullYear(), m.getUTCMonth(), m.getUTCDate()));
+}
+function defaultWeek(){
+  const now = new Date();
+  return (now.getDay() === 0 || now.getDay() === 6) ? shiftWeek(isoWeekKey(now), 1) : isoWeekKey(now);
+}
+function dayDate(key, i){ const d = weekMonday(key); d.setUTCDate(d.getUTCDate() + i); return d; }
+const fmtDay = d => d.getUTCDate() + '. ' + MONTHS[d.getUTCMonth()];
+
+// ---------- tilstand ----------
+const S = {view:'login', me:null, teams:[], vehicles:[], teamId:null, week:defaultWeek(),
+           data:null, stats:null, admin:null, accept:null, msg:'', link:null, forgot:false};
+const openKeys = new Set();
+const params = () => new URLSearchParams(location.hash.slice(1));
+function setHash(){
+  let h = '';
+  if (S.view === 'team' && S.teamId) h = `#team=${S.teamId}&week=${S.week}`;
+  else if (S.view === 'account' || S.view === 'admin') h = '#view=' + S.view;
+  history.replaceState(null, '', location.pathname + h);
+}
+
+async function api(method, url, body){
+  const res = await fetch(url, {method, credentials:'same-origin',
+    headers: {'Content-Type':'application/json','X-Requested-With':'sk'},
+    body: method === 'POST' ? JSON.stringify(body || {}) : undefined});
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && S.me){ S.me = null; S.view = 'login'; S.msg = 'Din session er udløbet. Log ind igen.'; render(); }
+  if (!res.ok) throw new Error(data.error || 'Noget gik galt');
+  return data;
+}
+function toast(msg, ok){
+  const t = $('#toast'); t.textContent = msg; t.className = 'show' + (ok ? ' ok' : '');
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.className = '', 3500);
+}
+async function act(fn, okMsg){
+  try { await fn(); if (okMsg) toast(okMsg, true); } catch(e){ toast(e.message); }
+  try { await refresh(); } catch(e){}
+  render();
+}
+
+function applyMe(m){
+  S.me = m.user; S.teams = m.teams; S.vehicles = m.vehicles;
+  const p = params();
+  const want = +p.get('team') || +localStorage.getItem('sk_team') || S.teamId;
+  S.teamId = S.teams.some(t => t.id === want) ? want : (S.teams[0] && S.teams[0].id) || null;
+  if (/^\d{4}-W\d{2}$/.test(p.get('week') || '')) S.week = p.get('week');
+}
+async function loadMe(){ applyMe(await api('GET', '/api/me')); }
+async function loadTeam(){
+  S.data = S.stats = null;
+  if (!S.teamId) return;
+  try {
+    [S.data, S.stats] = await Promise.all([api('GET', `/api/teams/${S.teamId}/week/${S.week}`), api('GET', `/api/teams/${S.teamId}/stats`)]);
+    try { localStorage.setItem('sk_team', S.teamId); } catch(e){}
+  } catch(e){ toast(e.message); }
+}
+async function loadAdmin(){ S.admin = await api('GET', '/api/admin/overview'); }
+async function refresh(){
+  await loadMe();
+  if (S.view === 'team') await loadTeam();
+  if (S.view === 'admin') await loadAdmin();
+}
+
+// ---------- hjælpere til visning ----------
+const team = () => S.teams.find(t => t.id === S.teamId);
+const isTeamAdmin = () => (team() || {}).role === 'admin';
+const linkBox = l => l ? `<div class="linkbox"><div>${l.emailed ? `✅ Mail sendt til ${esc(l.email)}.` :
+  `${esc(l.email)}: ${l.mail_error ? esc(l.mail_error) + '. ' : ''}Send linket selv:`}</div>
+  <div>${esc(l.link)}</div><div><button type="button" data-act="copy" data-text="${esc(l.link)}">Kopiér link</button>
+  <button type="button" data-act="dismisslink" class="link">Skjul</button></div></div>` : '';
+const sortMine = list => [...list].sort((a, b) => isMine(b) - isMine(a));
+const isMine = c => c.parents.includes(S.me.id) ? 1 : 0;
+const childOpts = list => sortMine(list).map(c => `<option value="${c.id}">${esc(c.name)}${isMine(c) ? ' (mit barn)' : ''}</option>`).join('');
+
+// ---------- login / invitation ----------
+function loginHTML(){
+  if (S.forgot) return `<div class="center"><form class="authcard" data-form="forgot">
+    <h1>🚗 Glemt adgangskode</h1><p>Skriv din e-mail, så sender vi et link til at vælge en ny.</p>
+    <label>E-mail<input name="email" type="email" autocomplete="username" required></label>
+    <button class="primary">Send link</button><button type="button" class="link" data-act="back">Tilbage til login</button></form></div>`;
+  return `<div class="center"><form class="authcard" data-form="login">
+    <h1>🚗 Samkørsel</h1>
+    ${S.msg ? `<div class="error">${esc(S.msg)}</div>` : ''}
+    <label>E-mail<input name="email" type="email" autocomplete="username" required></label>
+    <label>Adgangskode<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="primary">Log ind</button>
+    <button type="button" class="link" data-act="forgot">Glemt adgangskode?</button>
+    <p>Adgang kræver en invitation fra holdets administrator.</p></form></div>`;
+}
+function acceptHTML(){
+  const {info} = S.accept, invite = info.purpose === 'invite';
+  return `<div class="center"><form class="authcard" data-form="accept">
+    <h1>${invite ? 'Velkommen til Samkørsel' : 'Vælg ny adgangskode'}</h1>
+    ${S.msg ? `<div class="error">${esc(S.msg)}</div>` : ''}
+    <p>${esc(info.email)}</p>
+    ${invite ? `<label>Dit navn (vises for de andre forældre)<input name="name" value="${esc(info.name)}" maxlength="60" required></label>` : ''}
+    <label>Adgangskode (mindst 8 tegn)<input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
+    <label>Gentag adgangskode<input name="password2" type="password" minlength="8" autocomplete="new-password" required></label>
+    <button class="primary">${invite ? 'Opret og log ind' : 'Gem og log ind'}</button></form></div>`;
+}
+
+// ---------- ugeplan ----------
+function slotHTML(day, dir, label){
+  const D = S.data, key = `s${day}-${dir}`;
+  const cars = D.cars.filter(c => c.day === day && c.dir === dir);
+  const drivers = new Set(cars.map(c => c.user_id));
+  const riding = new Set(cars.flatMap(c => c.riders));
+  const byId = Object.fromEntries(D.children.map(c => [c.id, c]));
+  const notRiding = D.children.filter(c => !riding.has(c.id));
+  const missing = notRiding.filter(c => !c.parents.some(p => drivers.has(p)));
+  const usedVeh = new Set(cars.map(c => c.vehicle_id));
+  const myFree = S.vehicles.filter(v => !usedVeh.has(v.id));
+  let h = `<section class="slot"><h4>${label}</h4>`;
+  if (!cars.length) h += `<p class="muted">Ingen biler endnu</p>`;
+  for (const c of cars){
+    const left = c.seats - c.riders.length, mine = c.user_id === S.me.id;
+    const kids = D.children.filter(k => k.parents.includes(c.user_id)).map(k => k.name);
+    h += `<div class="car"><div class="car-head"><strong class="${mine ? 'mine' : ''}">${esc(c.driver)} kører</strong>
+      <span class="badge ${left === 0 ? 'full' : ''}">${left === 0 ? 'Fuld' : left + ' ledig' + (left > 1 ? 'e' : '')} · ${c.riders.length}/${c.seats}</span>
+      ${mine || isTeamAdmin() ? `<button type="button" class="x" title="Fjern bil" data-act="delcar" data-id="${c.id}">✕</button>` : ''}</div>
+      <div class="note">${esc(c.vehicle)}${kids.length ? ' · forælder til ' + esc(kids.join(', ')) : ''}${c.note ? ' · ' + esc(c.note) : ''}</div>`;
+    if (c.riders.length) h += `<div class="chips">` + c.riders.map(r =>
+      `<span class="chip${byId[r] && isMine(byId[r]) ? ' mine' : ''}">${esc(byId[r] ? byId[r].name : '?')}<button type="button" class="x" title="Fjern fra bilen" data-act="delrider" data-car="${c.id}" data-child="${r}">×</button></span>`).join('') + `</div>`;
+    if (left > 0 && notRiding.length)
+      h += `<form class="inline" data-form="addrider" data-car="${c.id}"><select name="child">${childOpts(notRiding)}</select><button class="primary">Kør med</button></form>`;
+    if (mine){
+      const k = key + '-e' + c.id;
+      h += `<details class="add" data-key="${k}"${openKeys.has(k) ? ' open' : ''}><summary>Ændr pladser</summary>
+        <form class="inline" data-form="editcar" data-vehicle="${c.vehicle_id}" data-day="${day}" data-dir="${dir}" data-note="${esc(c.note)}">
+        <input name="seats" type="number" min="${Math.max(1, c.riders.length)}" max="${c.capacity}" value="${c.seats}"><button>Gem</button></form></details>`;
+    }
+    h += `</div>`;
+  }
+  if (cars.length && missing.length)
+    h += `<div class="muted">Mangler plads:</div><div class="chips">` + sortMine(missing).map(c => `<span class="chip plain warn">${esc(c.name)}</span>`).join('') + `</div>`;
+  h += `<details class="add" data-key="${key}"${openKeys.has(key) ? ' open' : ''}><summary>+ Jeg kan køre</summary>`;
+  if (!S.vehicles.length) h += `<p class="muted">Du har ingen biler endnu.</p><button type="button" data-act="goacct">Opret din bil</button>`;
+  else if (!myFree.length) h += `<p class="muted">Alle dine biler er allerede med.</p>`;
+  else h += `<form class="form" data-form="addcar" data-day="${day}" data-dir="${dir}">
+      <label>Bil<select name="vehicle">${myFree.map(v => `<option value="${v.id}" data-cap="${v.capacity}">${esc(v.name)} (${v.capacity} pladser)</option>`).join('')}</select></label>
+      <label>Pladser til børn den dag<input name="seats" type="number" min="1" max="${myFree[0].capacity}" value="${myFree[0].capacity}"></label>
+      <label>Note (valgfri)<input name="note" maxlength="200" placeholder="fx henter lige efter 15"></label>
+      <button class="primary">Opret bil</button></form>`;
+  return h + `</details></section>`;
+}
+
+function childrenPanel(D){
+  const mine = D.children.filter(c => isMine(c));
+  let h = `<details class="panel" data-key="p-children"${openKeys.has('p-children') ? ' open' : ''}><summary>Børn</summary>`;
+  if (!D.children.length) h += `<p class="muted">Der er ikke tilføjet nogen børn endnu.</p>`;
+  else h += `<form class="form" data-form="mychildren"><div class="hint">Vælg dine egne børn, så de bliver markeret i ugeplanen.</div>` +
+    D.children.map(c => `<label class="check"><input type="checkbox" name="c${c.id}" ${isMine(c) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') +
+    `<button class="primary">Gem mine børn</button></form>`;
+  if (isTeamAdmin()) h += `<hr><form class="row" data-form="addchildren"><label>Tilføj børn (flere med komma)<input name="names" required></label><button class="primary">Tilføj</button></form>
+    <div class="chips">` + D.children.map(c => `<span class="chip">${esc(c.name)}<button type="button" class="x" title="Fjern barn" data-act="delchild" data-id="${c.id}" data-name="${esc(c.name)}">×</button></span>`).join('') + `</div>`;
+  return h + `</details>`;
+}
+function membersPanel(D){
+  const ta = isTeamAdmin();
+  let h = `<details class="panel" data-key="p-members"${openKeys.has('p-members') ? ' open' : ''}><summary>Medlemmer (${D.members.length})</summary>
+    <table><tr><th>Navn</th><th>Rolle</th><th></th></tr>` + D.members.map(m => `<tr><td>${esc(m.name)}${m.invited ? ' <span class="tag warn">inviteret</span>' : ''}
+      ${m.email ? `<div class="hint">${esc(m.email)}</div>` : ''}</td>
+      <td>${ta ? `<select data-act-change="role" data-uid="${m.id}"><option value="member"${m.role === 'member' ? ' selected' : ''}>Medlem</option><option value="admin"${m.role === 'admin' ? ' selected' : ''}>Holdadmin</option></select>` : (m.role === 'admin' ? 'Holdadmin' : 'Medlem')}</td>
+      <td class="r">${ta || m.id === S.me.id ? `<button type="button" class="x" title="${m.id === S.me.id ? 'Forlad holdet' : 'Fjern fra holdet'}" data-act="delmember" data-uid="${m.id}" data-self="${m.id === S.me.id ? 1 : 0}">✕</button>` : ''}</td></tr>`).join('') + `</table>`;
+  if (ta) h += `<form class="form" data-form="invite"><div class="hint">Invitér en forælder – de får et link på mail til at oprette en adgangskode.</div>
+    <div class="row"><label>E-mail<input name="email" type="email" required></label><label>Navn (valgfrit)<input name="name" maxlength="60"></label></div>
+    <div class="row"><label>Rolle<select name="role"><option value="member">Medlem</option><option value="admin">Holdadmin</option></select></label><button class="primary">Send invitation</button></div></form>${linkBox(S.link)}`;
+  return h + `</details>`;
+}
+function statsPanel(){
+  const st = S.stats;
+  return `<details class="panel" data-key="p-stats"${openKeys.has('p-stats') ? ' open' : ''}><summary>Kørselsoversigt (alle uger)</summary>
+    <table><tr><th>Chauffør</th><th class="r">Ture</th><th class="r">Børn kørt</th></tr>` +
+    st.drivers.map(d => `<tr><td>${esc(d.name)}</td><td class="r">${d.driven}</td><td class="r">${d.carried}</td></tr>`).join('') + `</table>
+    <table><tr><th>Barn</th><th class="r">Gange med i bil</th></tr>` +
+    st.children.map(c => `<tr><td>${esc(c.name)}</td><td class="r">${c.rode}</td></tr>`).join('') + `</table></details>`;
+}
+function settingsPanel(D){
+  return `<details class="panel" data-key="p-set"${openKeys.has('p-set') ? ' open' : ''}><summary>Holdets indstillinger</summary>
+    <form class="form" data-form="teamsettings"><label>Holdnavn<input name="name" value="${esc(D.team.name)}" maxlength="60" required></label>
+    <div class="hint">Ugedage med samkørsel</div><div class="chips">` +
+    DAYS.map((d, i) => `<label class="check"><input type="checkbox" name="d${i}" ${D.team.days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('') +
+    `</div><button class="primary">Gem</button></form></details>`;
+}
+
+function teamHTML(){
+  if (!S.teams.length) return `<div class="empty">Du er ikke tilknyttet nogen hold endnu.<br>Bed en administrator om at invitere dig.${S.me.is_admin ? '<br><br><button data-act="goadmin" class="primary">Gå til administration</button>' : ''}</div>`;
+  const D = S.data;
+  if (!D) return `<div class="empty">Henter …</div>`;
+  const todayKey = isoWeekKey(new Date()), todayIdx = (new Date().getDay() + 6) % 7;
+  let h = `<div class="grid">` + D.team.days.map(i => `<div class="day${S.week === todayKey && i === todayIdx ? ' today' : ''}">
+    <h3>${DAYS[i]}<small>${fmtDay(dayDate(S.week, i))}</small></h3>${DIRS.map(([dir, label]) => slotHTML(i, dir, label)).join('')}</div>`).join('') + `</div>`;
+  h += `<div class="panels">${childrenPanel(D)}${membersPanel(D)}${statsPanel()}${isTeamAdmin() ? settingsPanel(D) : ''}</div>`;
+  return h;
+}
+
+// ---------- konto & biler ----------
+function accountHTML(){
+  return `<div class="card"><h2>Min konto</h2><p class="hint">${esc(S.me.email)}</p>
+    <form class="row" data-form="account"><label>Navn<input name="name" value="${esc(S.me.name)}" maxlength="60" required></label><button class="primary">Gem</button></form></div>
+  <div class="card"><h2>Mine biler</h2>
+    <p class="hint">Opret de biler, du kører med. Pladser = børn du kan have med ud over dig selv. Hver dag vælger du selv, hvor mange pladser du tilbyder.</p>
+    ${S.vehicles.length ? `<table class="t"><tr><th>Navn</th><th>Pladser</th><th></th></tr>` + S.vehicles.map(v => `<tr><td colspan="3"><form class="row" data-form="vehicle" data-id="${v.id}">
+      <label>Navn<input name="name" value="${esc(v.name)}" maxlength="40" required></label><label>Pladser<input name="capacity" type="number" min="1" max="8" value="${v.capacity}"></label>
+      <button class="primary">Gem</button><button type="button" class="danger" data-act="delvehicle" data-id="${v.id}" data-name="${esc(v.name)}">Slet</button></form></td></tr>`).join('') + `</table>` : '<p class="muted">Du har ingen biler endnu.</p>'}
+    <form class="row" data-form="vehicle"><label>Ny bil<input name="name" placeholder="fx Volvo V70" maxlength="40" required></label>
+      <label>Pladser<input name="capacity" type="number" min="1" max="8" value="4"></label><button class="primary">Tilføj bil</button></form></div>
+  <div class="card"><h2>Skift adgangskode</h2><form class="form" data-form="password">
+    <label>Nuværende adgangskode<input name="current" type="password" autocomplete="current-password" required></label>
+    <label>Ny adgangskode (mindst 8 tegn)<input name="new" type="password" minlength="8" autocomplete="new-password" required></label>
+    <button class="primary">Skift adgangskode</button></form></div>`;
+}
+
+// ---------- administration ----------
+function adminHTML(){
+  const A = S.admin;
+  if (!A) return `<div class="empty">Henter …</div>`;
+  return `${A.mail_configured ? '' : '<div class="error">Mail er ikke sat op på serveren – invitationslinks skal sendes manuelt (de vises her).</div>'}
+  <div class="card"><h2>Hold</h2><table class="t"><tr><th>Navn</th><th class="r">Medlemmer</th><th class="r">Børn</th><th></th></tr>` +
+    A.teams.map(t => `<tr><td>${esc(t.name)}</td><td class="r">${t.members}</td><td class="r">${t.children}</td>
+      <td class="r"><button type="button" class="x" title="Slet hold" data-act="delteam" data-id="${t.id}" data-name="${esc(t.name)}">✕</button></td></tr>`).join('') + `</table>
+    <form class="row" data-form="newteam"><label>Nyt hold<input name="name" maxlength="60" required placeholder="fx U11 piger"></label><button class="primary">Opret hold</button></form>
+    <p class="hint">Du bliver selv holdadministrator for nye hold. Administratorer ser kun holdenes indhold, hvis de er medlem.</p></div>
+  <div class="card"><h2>Invitér bruger</h2><form class="form" data-form="admininvite">
+    <div class="row"><label>E-mail<input name="email" type="email" required></label><label>Navn (valgfrit)<input name="name" maxlength="60"></label></div>
+    <div class="row"><label>Hold<select name="team_id"><option value="">(ingen hold endnu)</option>${A.teams.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select></label>
+    <label>Rolle på holdet<select name="role"><option value="member">Medlem</option><option value="admin">Holdadmin</option></select></label></div>
+    <label class="check"><input type="checkbox" name="is_admin"> Gør til administrator for hele systemet</label>
+    <button class="primary">Send invitation</button></form>${linkBox(S.link)}
+    <p class="hint">Findes e-mailen allerede, bliver brugeren blot tilføjet til holdet.</p></div>
+  <div class="card"><h2>Brugere (${A.users.length})</h2><table class="t"><tr><th>Bruger</th><th>Hold</th><th></th></tr>` +
+    A.users.map(u => `<tr><td>${esc(u.name || '–')}<div class="hint">${esc(u.email)}</div>
+      ${u.is_admin ? '<span class="tag">Admin</span> ' : ''}${u.invited ? '<span class="tag warn">Inviteret</span> ' : ''}${u.active ? '' : '<span class="tag warn">Deaktiveret</span>'}</td>
+      <td><div class="chips">${u.teams.map(t => `<span class="chip">${esc(t.name)}${t.role === 'admin' ? ' ★' : ''}<button type="button" class="x" title="Fjern fra holdet" data-act="admrmmember" data-team="${t.id}" data-uid="${u.id}">×</button></span>`).join('')}</div></td>
+      <td class="r"><button type="button" data-act="userlink" data-id="${u.id}">${u.invited ? 'Send invitation igen' : 'Nulstil kode'}</button>
+      ${u.id === S.me.id ? '' : `<button type="button" data-act="useractive" data-id="${u.id}" data-v="${u.active ? 0 : 1}">${u.active ? 'Deaktiver' : 'Aktiver'}</button>
+      <button type="button" data-act="useradmin" data-id="${u.id}" data-v="${u.is_admin ? 0 : 1}">${u.is_admin ? 'Fjern admin' : 'Gør til admin'}</button>
+      <button type="button" class="danger" data-act="deluser" data-id="${u.id}" data-name="${esc(u.name || u.email)}">Slet</button>`}</td></tr>`).join('') + `</table></div>`;
+}
+
+// ---------- ramme ----------
+function headerHTML(){
+  let nav = '';
+  if (S.view === 'team' && S.teams.length){
+    const mon = weekMonday(S.week), fri = dayDate(S.week, 6);
+    nav = `${S.teams.length > 1 ? `<select data-act-change="team">${S.teams.map(t => `<option value="${t.id}"${t.id === S.teamId ? ' selected' : ''}>${esc(t.name)}</option>`).join('')}</select>` : `<strong>${esc(team().name)}</strong>`}
+      <div class="weeknav"><button type="button" data-act="prev" aria-label="Forrige uge">‹</button>
+      <div class="label">Uge ${parseInt(S.week.slice(6), 10)}<small>${fmtDay(mon)} – ${fmtDay(fri)} ${fri.getUTCFullYear()}</small></div>
+      <button type="button" data-act="next" aria-label="Næste uge">›</button><button type="button" data-act="today">I dag</button></div>`;
+  } else if (S.view !== 'team') nav = `<button type="button" data-act="gohome">← Tilbage til ugeplan</button>`;
+  return `<header><h1 data-act="gohome">🚗 Samkørsel</h1>${nav}<div class="spacer usermenu"><span class="hint">${esc(S.me.name || S.me.email)}</span>
+    <button type="button" data-act="goacct">Konto & biler</button>${S.me.is_admin ? '<button type="button" data-act="goadmin">Administration</button>' : ''}
+    <button type="button" data-act="logout">Log ud</button></div></header>`;
+}
+function render(){
+  let h;
+  if (S.view === 'login') h = loginHTML();
+  else if (S.view === 'accept') h = acceptHTML();
+  else h = headerHTML() + `<main>${S.view === 'account' ? accountHTML() : S.view === 'admin' ? adminHTML() : teamHTML()}</main>`;
+  $('#app').innerHTML = h;
+  if (S.me) setHash();
+}
+
+// ---------- hændelser ----------
+async function goView(v){ S.view = v; S.link = null; try { await refresh(); } catch(e){ toast(e.message); } render(); }
+const confirmed = m => confirm(m);
+document.addEventListener('toggle', e => {
+  const k = e.target.dataset && e.target.dataset.key;
+  if (k) e.target.open ? openKeys.add(k) : openKeys.delete(k);
+}, true);
+
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const d = b.dataset, t = S.teamId;
+  switch (d.act){
+    case 'gohome': return goView('team');
+    case 'goacct': return goView('account');
+    case 'goadmin': return goView('admin');
+    case 'forgot': S.forgot = true; return render();
+    case 'back': S.forgot = false; return render();
+    case 'logout': return api('POST', '/api/logout').finally(() => { S.me = null; S.view = 'login'; S.msg = ''; history.replaceState(null, '', location.pathname); render(); });
+    case 'prev': S.week = shiftWeek(S.week, -1); return act(() => Promise.resolve());
+    case 'next': S.week = shiftWeek(S.week, 1); return act(() => Promise.resolve());
+    case 'today': S.week = defaultWeek(); return act(() => Promise.resolve());
+    case 'copy': return navigator.clipboard.writeText(d.text).then(() => toast('Link kopieret', true), () => toast('Kunne ikke kopiere – markér linket manuelt'));
+    case 'dismisslink': S.link = null; return render();
+    case 'delcar': if (confirmed('Fjern denne bil og dens passagerer?')) act(() => api('DELETE', `/api/teams/${t}/cars/${d.id}`)); return;
+    case 'delrider': return act(() => api('DELETE', `/api/teams/${t}/cars/${d.car}/riders/${d.child}`));
+    case 'delchild': if (confirmed(`Fjern ${d.name} fra holdet?`)) act(() => api('DELETE', `/api/teams/${t}/children/${d.id}`)); return;
+    case 'delmember': {
+      const self = d.self === '1';
+      if (confirmed(self ? 'Forlad holdet? Dine biler på holdet fjernes.' : 'Fjern medlemmet fra holdet? Medlemmets biler på holdet fjernes.'))
+        act(() => api('DELETE', `/api/teams/${t}/members/${d.uid}`)); return;
+    }
+    case 'delvehicle': if (confirmed(`Slet ${d.name}? Den fjernes også fra alle ugeplaner.`)) act(() => api('DELETE', '/api/vehicles/' + d.id)); return;
+    case 'delteam': if (confirmed(`Slet holdet ${d.name} med alle børn og biler? Det kan ikke fortrydes.`)) act(() => api('DELETE', '/api/admin/teams/' + d.id)); return;
+    case 'deluser': if (confirmed(`Slet ${d.name}? Det kan ikke fortrydes.`)) act(() => api('DELETE', '/api/admin/users/' + d.id)); return;
+    case 'admrmmember': if (confirmed('Fjern brugeren fra holdet?')) act(() => api('DELETE', `/api/teams/${d.team}/members/${d.uid}`)); return;
+    case 'useractive': return act(() => api('POST', '/api/admin/users/' + d.id, {active: d.v === '1'}));
+    case 'useradmin': return act(() => api('POST', '/api/admin/users/' + d.id, {is_admin: d.v === '1'}));
+    case 'userlink': return act(async () => {
+      const u = S.admin.users.find(x => x.id === +d.id);
+      S.link = {...await api('POST', `/api/admin/users/${d.id}/link`), email: u.email};
+    });
+  }
+});
+
+document.addEventListener('change', e => {
+  const el = e.target;
+  if (el.dataset.actChange === 'team'){ S.teamId = +el.value; return act(() => Promise.resolve()); }
+  if (el.dataset.actChange === 'role') return act(() => api('POST', `/api/teams/${S.teamId}/members/${el.dataset.uid}`, {role: el.value}));
+  if (el.name === 'vehicle' && el.form && el.form.dataset.form === 'addcar'){
+    const cap = +el.selectedOptions[0].dataset.cap, seats = el.form.elements.seats;
+    seats.max = cap; seats.value = cap;
+  }
+});
+
+document.addEventListener('submit', async e => {
+  const f = e.target, kind = f.dataset.form;
+  if (!kind) return;
+  e.preventDefault();
+  const v = Object.fromEntries(new FormData(f)), t = S.teamId, d = f.dataset;
+  switch (kind){
+    case 'login':
+      try { const m = await api('POST', '/api/login', {email: v.email, password: v.password}); S.msg = ''; applyMe(m); S.view = 'team'; await loadTeam(); }
+      catch(err){ S.msg = err.message; }
+      return render();
+    case 'forgot':
+      try { await api('POST', '/api/forgot', {email: v.email}); toast('Hvis adressen findes, er der sendt en mail', true); S.forgot = false; } catch(err){ toast(err.message); }
+      return render();
+    case 'accept':
+      if (v.password !== v.password2){ S.msg = 'Adgangskoderne er ikke ens'; return render(); }
+      try {
+        const m = await api('POST', '/api/accept', {token: S.accept.token, password: v.password, name: v.name});
+        history.replaceState(null, '', location.pathname); S.msg = ''; S.accept = null; applyMe(m); S.view = 'team'; await loadTeam();
+      } catch(err){ S.msg = err.message; }
+      return render();
+    case 'addrider': return act(() => api('POST', `/api/teams/${t}/cars/${d.car}/riders`, {child_id: v.child}));
+    case 'addcar': openKeys.delete(`s${d.day}-${d.dir}`);
+      return act(() => api('POST', `/api/teams/${t}/cars`, {week: S.week, day: +d.day, dir: d.dir, vehicle_id: v.vehicle, seats: v.seats, note: v.note}));
+    case 'editcar': return act(() => api('POST', `/api/teams/${t}/cars`, {week: S.week, day: +d.day, dir: d.dir, vehicle_id: d.vehicle, seats: v.seats, note: d.note}), 'Gemt');
+    case 'mychildren': return act(() => api('POST', `/api/teams/${t}/mychildren`,
+      {child_ids: Object.keys(v).filter(k => k[0] === 'c').map(k => +k.slice(1))}), 'Gemt');
+    case 'addchildren': return act(() => api('POST', `/api/teams/${t}/children`, {names: v.names}));
+    case 'invite': return act(async () => { S.link = {...await api('POST', `/api/teams/${t}/invite`, v), email: v.email}; });
+    case 'teamsettings': return act(() => api('POST', `/api/teams/${t}`, {name: v.name,
+      days: DAYS.map((_, i) => i).filter(i => 'd' + i in v)}), 'Gemt');
+    case 'account': return act(() => api('POST', '/api/account', {name: v.name}), 'Gemt');
+    case 'vehicle': return act(() => api('POST', '/api/vehicles', {id: d.id || undefined, name: v.name, capacity: v.capacity}), d.id ? 'Gemt' : 'Bil oprettet');
+    case 'password': return act(async () => { await api('POST', '/api/password', {current: v.current, new: v.new}); f.reset(); }, 'Adgangskode skiftet');
+    case 'newteam': return act(() => api('POST', '/api/admin/teams', {name: v.name}));
+    case 'admininvite': return act(async () => {
+      S.link = {...await api('POST', '/api/admin/invite', {email: v.email, name: v.name, team_id: v.team_id || null, role: v.role, is_admin: 'is_admin' in v}), email: v.email};
+    });
+  }
+});
+
+// ---------- start ----------
+async function boot(){
+  const p = params(), token = p.get('invite') || p.get('reset');
+  if (token){
+    try { S.accept = {token, info: await api('POST', '/api/token-info', {token})}; S.view = 'accept'; }
+    catch(e){ S.view = 'login'; S.msg = e.message; }
+    return render();
+  }
+  try {
+    await loadMe();
+    S.view = ['account', 'admin'].includes(p.get('view')) && (p.get('view') !== 'admin' || S.me.is_admin) ? p.get('view') : 'team';
+    await refresh();
+  } catch(e){ S.view = 'login'; S.me = null; }
+  render();
+}
+boot();

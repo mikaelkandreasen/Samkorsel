@@ -1,42 +1,127 @@
 #!/usr/bin/env python3
-"""Samkørsel – simpel ugeplan for samkørsel. Kun Python-standardbibliotek + SQLite."""
+"""Samkørsel – ugeplan for samkørsel med brugere, hold og invitationer.
+
+Kun Python-standardbibliotek + SQLite. Se README.md for opsætning.
+"""
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
+import smtplib
 import sqlite3
+import ssl
+import sys
+import threading
+import time
 import traceback
 from contextlib import closing
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+# ---------- konfiguration ----------
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 DB_PATH = DATA_DIR / "samkorsel.db"
+BACKUP_DIR = DATA_DIR / "backups"
 STATIC = Path(__file__).parent / "static"
 PORT = int(os.environ.get("PORT", "8080"))
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:8080").rstrip("/")
+TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+SMTP_HOST = os.environ.get("SMTP_HOST", "")
+SMTP_SECURITY = os.environ.get("SMTP_SECURITY", "starttls").lower()  # starttls | ssl | none
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "465" if SMTP_SECURITY == "ssl" else "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER or "samkorsel@localhost")
+BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", "14"))
+
+SESSION_SECONDS = 30 * 86400
+INVITE_SECONDS = 7 * 86400
+RESET_SECONDS = 2 * 3600
+SESSION_COOKIE = "sk_session"
+MIN_PASSWORD = 8
+
 WEEK_RE = re.compile(r"^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$")
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
 DIRS = ("aflever", "hent")
+DEFAULT_DAYS = "0,1,2,3,4"
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS children (
+CREATE TABLE IF NOT EXISTS users (
+    id         INTEGER PRIMARY KEY,
+    email      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name       TEXT NOT NULL DEFAULT '',
+    pw_hash    TEXT,
+    is_admin   INTEGER NOT NULL DEFAULT 0,
+    active     INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    purpose    TEXT NOT NULL CHECK (purpose IN ('invite','reset')),
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS teams (
     id   INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    name TEXT NOT NULL,
+    days TEXT NOT NULL DEFAULT '0,1,2,3,4'
+);
+CREATE TABLE IF NOT EXISTS memberships (
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role    TEXT NOT NULL CHECK (role IN ('admin','member')),
+    PRIMARY KEY (team_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS children (
+    id      INTEGER PRIMARY KEY,
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    name    TEXT NOT NULL COLLATE NOCASE,
+    UNIQUE (team_id, name)
+);
+CREATE TABLE IF NOT EXISTS user_children (
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    child_id INTEGER NOT NULL REFERENCES children(id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, child_id)
+);
+CREATE TABLE IF NOT EXISTS vehicles (
+    id       INTEGER PRIMARY KEY,
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name     TEXT NOT NULL,
+    capacity INTEGER NOT NULL CHECK (capacity BETWEEN 1 AND 8)
 );
 CREATE TABLE IF NOT EXISTS cars (
-    id       INTEGER PRIMARY KEY,
-    week     TEXT NOT NULL,
-    day      INTEGER NOT NULL CHECK (day BETWEEN 0 AND 4),
-    dir      TEXT NOT NULL CHECK (dir IN ('aflever','hent')),
-    child_id INTEGER NOT NULL REFERENCES children(id) ON DELETE CASCADE,
-    seats    INTEGER NOT NULL CHECK (seats BETWEEN 1 AND 8),
-    note     TEXT NOT NULL DEFAULT '',
-    UNIQUE (week, day, dir, child_id)
+    id         INTEGER PRIMARY KEY,
+    team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    week       TEXT NOT NULL,
+    day        INTEGER NOT NULL CHECK (day BETWEEN 0 AND 6),
+    dir        TEXT NOT NULL CHECK (dir IN ('aflever','hent')),
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    vehicle_id INTEGER NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+    seats      INTEGER NOT NULL CHECK (seats BETWEEN 1 AND 8),
+    note       TEXT NOT NULL DEFAULT '',
+    UNIQUE (team_id, week, day, dir, vehicle_id)
 );
 CREATE TABLE IF NOT EXISTS riders (
     car_id   INTEGER NOT NULL REFERENCES cars(id) ON DELETE CASCADE,
     child_id INTEGER NOT NULL REFERENCES children(id) ON DELETE CASCADE,
     PRIMARY KEY (car_id, child_id)
 );
+CREATE INDEX IF NOT EXISTS idx_cars_week ON cars(team_id, week);
 """
 
 
@@ -46,6 +131,7 @@ class ApiError(Exception):
         self.code, self.msg = code, msg
 
 
+# ---------- database ----------
 def db():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -55,8 +141,134 @@ def db():
 
 def init_db():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if DB_PATH.exists():
+        # Gammel v1-database (uden brugere/hold) flyttes til side i stedet for at blive ødelagt
+        with closing(sqlite3.connect(DB_PATH)) as c:
+            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "children" in tables and "teams" not in tables:
+            DB_PATH.rename(DATA_DIR / f"samkorsel.v1-{int(time.time())}.db")
     with closing(db()) as conn, conn:
         conn.executescript(SCHEMA)
+        conn.execute("PRAGMA journal_mode = WAL")
+
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def now():
+    return int(time.time())
+
+
+# ---------- kodeord ----------
+def hash_pw(pw):
+    salt = os.urandom(16)
+    h = hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return "scrypt$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(h).decode()
+
+
+def verify_pw(pw, stored):
+    try:
+        _, s, h = stored.split("$")
+        salt, exp = base64.b64decode(s), base64.b64decode(h)
+    except Exception:
+        return False
+    got = hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return hmac.compare_digest(got, exp)
+
+
+DUMMY_HASH = hash_pw(secrets.token_hex(8))
+
+
+def check_new_password(pw):
+    if not isinstance(pw, str) or len(pw) < MIN_PASSWORD:
+        raise ApiError(400, f"Adgangskoden skal være mindst {MIN_PASSWORD} tegn")
+    if len(pw) > 200:
+        raise ApiError(400, "Adgangskoden er for lang")
+
+
+# ---------- forsøgsbegrænsning ----------
+_hits, _hits_lock = {}, threading.Lock()
+
+
+def rl_ok(key, limit, window=900):
+    t = time.time()
+    with _hits_lock:
+        lst = [x for x in _hits.get(key, []) if t - x < window]
+        _hits[key] = lst
+        return len(lst) < limit
+
+
+def rl_hit(*keys):
+    t = time.time()
+    with _hits_lock:
+        for k in keys:
+            _hits.setdefault(k, []).append(t)
+
+
+def rl_clear(key):
+    with _hits_lock:
+        _hits.pop(key, None)
+
+
+# ---------- mail ----------
+def send_mail(to, subject, body):
+    """Returnerer (ok, fejltekst)."""
+    if not SMTP_HOST:
+        return False, "Mail er ikke sat op på serveren"
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = SMTP_FROM, to, subject
+    msg.set_content(body)
+    try:
+        if SMTP_SECURITY == "ssl":
+            s = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=10, context=ssl.create_default_context())
+        else:
+            s = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10)
+            if SMTP_SECURITY == "starttls":
+                s.starttls(context=ssl.create_default_context())
+        with s:
+            if SMTP_USER:
+                s.login(SMTP_USER, SMTP_PASSWORD)
+            s.send_message(msg)
+        return True, ""
+    except Exception as e:  # netværk, login, afvist modtager ...
+        print("Mailfejl:", repr(e), flush=True)
+        return False, "Mailen kunne ikke sendes"
+
+
+# ---------- hjælpere ----------
+class Ctx:
+    def __init__(self, handler, conn, body):
+        self.h, self.conn, self.body, self.user = handler, conn, body, None
+        self.cookies = []
+        self.secure = COOKIE_SECURE or (
+            TRUST_PROXY and handler.headers.get("X-Forwarded-Proto", "").lower() == "https")
+        if TRUST_PROXY and handler.headers.get("X-Forwarded-For"):
+            self.ip = handler.headers["X-Forwarded-For"].split(",")[-1].strip()  # det proxyen selv tilføjede
+        else:
+            self.ip = handler.client_address[0]
+
+    def set_session_cookie(self, token, max_age):
+        parts = [f"{SESSION_COOKIE}={token}", "Path=/", "HttpOnly", "SameSite=Lax", f"Max-Age={max_age}"]
+        if self.secure:
+            parts.append("Secure")
+        self.cookies.append("; ".join(parts))
+
+
+def norm_email(v):
+    e = str(v or "").strip().lower()
+    if len(e) > 254 or not EMAIL_RE.match(e):
+        raise ApiError(400, "Ugyldig e-mailadresse")
+    return e
+
+
+def clean_name(v, label="Navn", maxlen=60, required=False):
+    n = " ".join(str(v or "").split())
+    if required and not n:
+        raise ApiError(400, f"{label} mangler")
+    if len(n) > maxlen:
+        raise ApiError(400, f"{label} er for langt")
+    return n
 
 
 def as_int(v, label, lo, hi):
@@ -69,138 +281,600 @@ def as_int(v, label, lo, hi):
     return n
 
 
-def child_or_404(conn, cid):
-    row = conn.execute("SELECT * FROM children WHERE id=?", (cid,)).fetchone()
+def parse_days(v):
+    if not isinstance(v, list):
+        raise ApiError(400, "Ugedage er ugyldige")
+    days = sorted({as_int(x, "Ugedag", 0, 6) for x in v})
+    if not days:
+        raise ApiError(400, "Vælg mindst én ugedag")
+    return ",".join(map(str, days))
+
+
+def days_list(s):
+    return [int(x) for x in s.split(",") if x != ""]
+
+
+def make_token(conn, user_id, purpose, ttl):
+    t = secrets.token_urlsafe(32)
+    conn.execute("DELETE FROM tokens WHERE user_id=?", (user_id,))
+    conn.execute("INSERT INTO tokens(token_hash,user_id,purpose,expires_at) VALUES (?,?,?,?)",
+                 (sha(t), user_id, purpose, now() + ttl))
+    return t
+
+
+def start_session(ctx, user_id):
+    ctx.conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now(),))
+    token = secrets.token_urlsafe(32)
+    t = now()
+    ctx.conn.execute("INSERT INTO sessions(token_hash,user_id,created_at,last_seen,expires_at) VALUES (?,?,?,?,?)",
+                     (sha(token), user_id, t, t, t + SESSION_SECONDS))
+    ctx.set_session_cookie(token, SESSION_SECONDS)
+
+
+def current_user(ctx):
+    raw = ctx.h.headers.get("Cookie", "")
+    token = None
+    for part in raw.split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == SESSION_COOKIE:
+            token = v
+    if not token:
+        return None
+    row = ctx.conn.execute(
+        "SELECT u.*, s.last_seen FROM sessions s JOIN users u ON u.id=s.user_id "
+        "WHERE s.token_hash=? AND s.expires_at>? AND u.active=1", (sha(token), now())).fetchone()
     if not row:
-        raise ApiError(404, "Barnet findes ikke")
+        return None
+    if now() - row["last_seen"] > 86400:  # løbende forlængelse
+        ctx.conn.execute("UPDATE sessions SET last_seen=?, expires_at=? WHERE token_hash=?",
+                         (now(), now() + SESSION_SECONDS, sha(token)))
+        ctx.set_session_cookie(token, SESSION_SECONDS)
     return row
 
 
-def children_list(conn):
-    return [dict(r) for r in conn.execute("SELECT id, name FROM children ORDER BY name COLLATE NOCASE")]
+def me_payload(conn, u):
+    teams = [{"id": r["id"], "name": r["name"], "role": r["role"], "days": days_list(r["days"])}
+             for r in conn.execute(
+                 "SELECT t.id,t.name,t.days,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
+                 "WHERE m.user_id=? ORDER BY t.name COLLATE NOCASE", (u["id"],))]
+    vehicles = [dict(r) for r in conn.execute(
+        "SELECT id,name,capacity FROM vehicles WHERE user_id=? ORDER BY name COLLATE NOCASE", (u["id"],))]
+    return {"user": {"id": u["id"], "email": u["email"], "name": u["name"], "is_admin": bool(u["is_admin"])},
+            "teams": teams, "vehicles": vehicles}
 
 
-# ---------- routes ----------
-def r_children(conn, body):
-    return children_list(conn)
-
-
-def r_add_children(conn, body):
-    raw = body.get("names", body.get("name", ""))
-    names = [n.strip() for n in re.split(r"[,\n;]", str(raw)) if n.strip()]
-    if not names:
-        raise ApiError(400, "Skriv mindst ét navn")
-    for n in names:
-        if len(n) > 40:
-            raise ApiError(400, "Navnet er for langt")
-        conn.execute("INSERT OR IGNORE INTO children(name) VALUES (?)", (n,))
-    return children_list(conn)
-
-
-def r_del_child(conn, body, cid):
-    conn.execute("DELETE FROM children WHERE id=?", (int(cid),))
-    return {"ok": True}
-
-
-def r_week(conn, body, week):
-    if not WEEK_RE.match(week):
-        raise ApiError(400, "Ugyldig uge")
-    cars = []
-    for c in conn.execute("SELECT * FROM cars WHERE week=? ORDER BY id", (week,)):
-        d = dict(c)
-        d["riders"] = [r["child_id"] for r in conn.execute(
-            "SELECT child_id FROM riders WHERE car_id=? ORDER BY rowid", (c["id"],))]
-        cars.append(d)
-    return {"week": week, "children": children_list(conn), "cars": cars}
-
-
-def r_upsert_car(conn, body):
-    week = str(body.get("week", ""))
-    if not WEEK_RE.match(week):
-        raise ApiError(400, "Ugyldig uge")
-    day = as_int(body.get("day"), "Dag", 0, 4)
-    direction = body.get("dir")
-    if direction not in DIRS:
-        raise ApiError(400, "Ugyldig retning")
-    child = child_or_404(conn, as_int(body.get("child_id"), "Barn", 1, 10**9))
-    seats = as_int(body.get("seats"), "Antal pladser", 1, 8)
-    note = str(body.get("note", "")).strip()[:200]
-    existing = conn.execute(
-        "SELECT id FROM cars WHERE week=? AND day=? AND dir=? AND child_id=?",
-        (week, day, direction, child["id"])).fetchone()
-    if existing:
-        n = conn.execute("SELECT COUNT(*) FROM riders WHERE car_id=?", (existing["id"],)).fetchone()[0]
-        if seats < n:
-            raise ApiError(400, f"Der er allerede {n} med i bilen")
-        conn.execute("UPDATE cars SET seats=?, note=? WHERE id=?", (seats, note, existing["id"]))
-        return {"id": existing["id"]}
-    # Hvis barnet sad på en anden bil samme dag/retning, bliver det nu selv chauffør
-    conn.execute(
-        "DELETE FROM riders WHERE child_id=? AND car_id IN "
-        "(SELECT id FROM cars WHERE week=? AND day=? AND dir=?)",
-        (child["id"], week, day, direction))
-    cur = conn.execute(
-        "INSERT INTO cars(week, day, dir, child_id, seats, note) VALUES (?,?,?,?,?,?)",
-        (week, day, direction, child["id"], seats, note))
+def r_vehicle_save(ctx):
+    b = ctx.body
+    name = clean_name(b.get("name"), "Bilens navn", 40, required=True)
+    cap = as_int(b.get("capacity"), "Antal pladser", 1, 8)
+    vid = b.get("id")
+    if vid:
+        v = ctx.conn.execute("SELECT * FROM vehicles WHERE id=? AND user_id=?", (as_int(vid, "Bil", 1, 10**9), ctx.user["id"])).fetchone()
+        if not v:
+            raise ApiError(404, "Bilen findes ikke")
+        most = ctx.conn.execute(
+            "SELECT COALESCE(MAX(n),0) FROM (SELECT COUNT(r.child_id) AS n FROM cars c LEFT JOIN riders r ON r.car_id=c.id "
+            "WHERE c.vehicle_id=? GROUP BY c.id)", (v["id"],)).fetchone()[0]
+        if cap < most:
+            raise ApiError(400, f"Der er allerede {most} børn med i bilen i en af ugerne")
+        ctx.conn.execute("UPDATE vehicles SET name=?, capacity=? WHERE id=?", (name, cap, v["id"]))
+        ctx.conn.execute("UPDATE cars SET seats=MIN(seats, ?) WHERE vehicle_id=?", (cap, v["id"]))
+        return {"id": v["id"]}
+    if ctx.conn.execute("SELECT COUNT(*) FROM vehicles WHERE user_id=?", (ctx.user["id"],)).fetchone()[0] >= 10:
+        raise ApiError(400, "Du kan højst have 10 biler")
+    cur = ctx.conn.execute("INSERT INTO vehicles(user_id,name,capacity) VALUES (?,?,?)", (ctx.user["id"], name, cap))
     return {"id": cur.lastrowid}
 
 
-def r_del_car(conn, body, car_id):
-    conn.execute("DELETE FROM cars WHERE id=?", (int(car_id),))
+def r_vehicle_delete(ctx, vid):
+    ctx.conn.execute("DELETE FROM vehicles WHERE id=? AND user_id=?", (int(vid), ctx.user["id"]))
     return {"ok": True}
 
 
-def r_add_rider(conn, body, car_id):
-    car = conn.execute("SELECT * FROM cars WHERE id=?", (int(car_id),)).fetchone()
+def team_row(ctx, tid):
+    t = ctx.conn.execute("SELECT * FROM teams WHERE id=?", (int(tid),)).fetchone()
+    if not t:
+        raise ApiError(404, "Holdet findes ikke")
+    return t
+
+
+def role_in(ctx, tid):
+    r = ctx.conn.execute("SELECT role FROM memberships WHERE team_id=? AND user_id=?",
+                         (int(tid), ctx.user["id"])).fetchone()
+    return r["role"] if r else None
+
+
+def need_member(ctx, tid):
+    """Adgang til holdets indhold. Ikke-medlemmer får 404, så eksistens ikke afsløres."""
+    role = role_in(ctx, tid)
+    if not role:
+        raise ApiError(404, "Holdet findes ikke")
+    return team_row(ctx, tid), role
+
+
+def need_manage(ctx, tid):
+    """Holdadministrator eller global administrator."""
+    role = role_in(ctx, tid)
+    if role != "admin":
+        if ctx.user["is_admin"]:
+            team_row(ctx, tid)
+        elif role:
+            raise ApiError(403, "Kun holdadministratorer kan det")
+        else:
+            raise ApiError(404, "Holdet findes ikke")
+    return team_row(ctx, tid)
+
+
+def count_admins(conn):
+    return conn.execute("SELECT COUNT(*) FROM users WHERE is_admin=1 AND active=1").fetchone()[0]
+
+
+# ---------- login / konto ----------
+def r_login(ctx):
+    email = str(ctx.body.get("email", "")).strip().lower()
+    pw = str(ctx.body.get("password", ""))[:200]
+    if not (rl_ok(("ip", ctx.ip), 30) and rl_ok(("acct", email), 8)):
+        raise ApiError(429, "For mange forsøg. Prøv igen om lidt.")
+    u = ctx.conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+    ok = verify_pw(pw, u["pw_hash"] if u and u["pw_hash"] else DUMMY_HASH)
+    if not (u and u["pw_hash"] and u["active"] and ok):
+        rl_hit(("ip", ctx.ip), ("acct", email))
+        raise ApiError(401, "Forkert e-mail eller adgangskode")
+    rl_clear(("acct", email))
+    start_session(ctx, u["id"])
+    return me_payload(ctx.conn, u)
+
+
+def r_logout(ctx):
+    raw = ctx.h.headers.get("Cookie", "")
+    for part in raw.split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == SESSION_COOKIE:
+            ctx.conn.execute("DELETE FROM sessions WHERE token_hash=?", (sha(v),))
+    ctx.set_session_cookie("", 0)
+    return {"ok": True}
+
+
+def r_me(ctx):
+    return me_payload(ctx.conn, ctx.user)
+
+
+def r_account(ctx):
+    name = clean_name(ctx.body.get("name"), required=True)
+    ctx.conn.execute("UPDATE users SET name=? WHERE id=?", (name, ctx.user["id"]))
+    return {"ok": True}
+
+
+def r_password(ctx):
+    cur, new = str(ctx.body.get("current", "")), ctx.body.get("new", "")
+    if not rl_ok(("pw", ctx.user["id"]), 8):
+        raise ApiError(429, "For mange forsøg. Prøv igen om lidt.")
+    if not verify_pw(cur, ctx.user["pw_hash"]):
+        rl_hit(("pw", ctx.user["id"]))
+        raise ApiError(400, "Nuværende adgangskode er forkert")
+    check_new_password(new)
+    ctx.conn.execute("UPDATE users SET pw_hash=? WHERE id=?", (hash_pw(new), ctx.user["id"]))
+    # log alle andre enheder ud
+    raw = ctx.h.headers.get("Cookie", "")
+    keep = next((sha(v) for k, _, v in (p.strip().partition("=") for p in raw.split(";")) if k == SESSION_COOKIE), "")
+    ctx.conn.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", (ctx.user["id"], keep))
+    return {"ok": True}
+
+
+def token_row(conn, token):
+    row = conn.execute(
+        "SELECT t.*, u.email, u.name, u.active FROM tokens t JOIN users u ON u.id=t.user_id "
+        "WHERE t.token_hash=? AND t.expires_at>?", (sha(str(token or "")), now())).fetchone()
+    if not row or not row["active"]:
+        raise ApiError(404, "Linket er udløbet eller ugyldigt")
+    return row
+
+
+def r_token_info(ctx):
+    if not rl_ok(("tok", ctx.ip), 30):
+        raise ApiError(429, "For mange forsøg. Prøv igen om lidt.")
+    rl_hit(("tok", ctx.ip))
+    t = token_row(ctx.conn, ctx.body.get("token"))
+    return {"email": t["email"], "name": t["name"], "purpose": t["purpose"]}
+
+
+def r_accept(ctx):
+    if not rl_ok(("tok", ctx.ip), 30):
+        raise ApiError(429, "For mange forsøg. Prøv igen om lidt.")
+    rl_hit(("tok", ctx.ip))
+    t = token_row(ctx.conn, ctx.body.get("token"))
+    check_new_password(ctx.body.get("password"))
+    name = clean_name(ctx.body.get("name")) or t["name"] or t["email"].split("@")[0]
+    ctx.conn.execute("UPDATE users SET pw_hash=?, name=? WHERE id=?", (hash_pw(ctx.body["password"]), name, t["user_id"]))
+    ctx.conn.execute("DELETE FROM tokens WHERE user_id=?", (t["user_id"],))
+    ctx.conn.execute("DELETE FROM sessions WHERE user_id=?", (t["user_id"],))
+    start_session(ctx, t["user_id"])
+    u = ctx.conn.execute("SELECT * FROM users WHERE id=?", (t["user_id"],)).fetchone()
+    return me_payload(ctx.conn, u)
+
+
+def issue_link(ctx, user, notify=True, team_name=None):
+    """Opretter invitations-/nulstillingslink (eller blot login-link) og forsøger at mailse det."""
+    if user["pw_hash"]:
+        link = BASE_URL
+        if team_name:
+            subject = f"Du er tilføjet til {team_name} i Samkørsel"
+            body = f"Hej {user['name'] or ''}\n\nDu er blevet tilføjet til holdet {team_name} i Samkørsel.\nLog ind her: {link}\n"
+        else:
+            token = make_token(ctx.conn, user["id"], "reset", RESET_SECONDS)
+            link = f"{BASE_URL}/#reset={token}"
+            subject = "Nulstil din adgangskode til Samkørsel"
+            body = f"Hej {user['name'] or ''}\n\nBrug dette link til at vælge en ny adgangskode (gælder i 2 timer):\n{link}\n"
+    else:
+        token = make_token(ctx.conn, user["id"], "invite", INVITE_SECONDS)
+        link = f"{BASE_URL}/#invite={token}"
+        subject = "Du er inviteret til Samkørsel"
+        extra = f" til holdet {team_name}" if team_name else ""
+        body = (f"Hej {user['name'] or ''}\n\nDu er inviteret{extra} i Samkørsel. Brug linket her til at oprette din adgangskode "
+                f"(gælder i 7 dage):\n{link}\n")
+    emailed, err = (send_mail(user["email"], subject, body) if notify else (False, ""))
+    return {"link": link, "emailed": emailed, "mail_error": err}
+
+
+def r_forgot(ctx):
+    if not rl_ok(("forgot", ctx.ip), 10):
+        raise ApiError(429, "For mange forsøg. Prøv igen om lidt.")
+    rl_hit(("forgot", ctx.ip))
+    email = str(ctx.body.get("email", "")).strip().lower()
+    u = ctx.conn.execute("SELECT * FROM users WHERE email=? AND active=1", (email,)).fetchone()
+    if u and SMTP_HOST:
+        info = issue_link(ctx, u, notify=False)
+        link = info["link"]
+        threading.Thread(target=send_mail, daemon=True, args=(
+            u["email"], "Nulstil din adgangskode til Samkørsel",
+            f"Hej {u['name'] or ''}\n\nBrug dette link til at vælge en adgangskode (gælder kort tid):\n{link}\n\n"
+            "Har du ikke bedt om det, kan du blot ignorere mailen.\n")).start()
+    return {"ok": True}  # samme svar uanset om adressen findes
+
+
+# ---------- invitationer ----------
+def invite_user(ctx, email, name, team_id, role, make_admin):
+    email = norm_email(email)
+    name = clean_name(name)
+    team = team_row(ctx, team_id) if team_id else None
+    if role not in ("admin", "member"):
+        raise ApiError(400, "Ugyldig rolle")
+    u = ctx.conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+    created = False
+    if not u:
+        cur = ctx.conn.execute("INSERT INTO users(email,name,is_admin,created_at) VALUES (?,?,?,?)",
+                               (email, name, 1 if make_admin else 0, now()))
+        u = ctx.conn.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
+        created = True
+    elif not u["active"]:
+        raise ApiError(400, "Brugeren er deaktiveret")
+    elif make_admin and not u["is_admin"]:
+        ctx.conn.execute("UPDATE users SET is_admin=1 WHERE id=?", (u["id"],))
+    if team:
+        ctx.conn.execute("INSERT OR IGNORE INTO memberships(team_id,user_id,role) VALUES (?,?,?)", (team["id"], u["id"], role))
+    info = issue_link(ctx, u, team_name=team["name"] if team else None)
+    info.update({"user_id": u["id"], "created": created})
+    return info
+
+
+def r_team_invite(ctx, tid):
+    need_manage(ctx, tid)
+    return invite_user(ctx, ctx.body.get("email"), ctx.body.get("name"), int(tid),
+                       ctx.body.get("role", "member"), False)
+
+
+def r_admin_invite(ctx):
+    tid = ctx.body.get("team_id")
+    return invite_user(ctx, ctx.body.get("email"), ctx.body.get("name"), int(tid) if tid else None,
+                       ctx.body.get("role", "member"), bool(ctx.body.get("is_admin")))
+
+
+# ---------- hold: indstillinger, medlemmer, børn ----------
+def r_team_update(ctx, tid):
+    need_manage(ctx, tid)
+    name = clean_name(ctx.body.get("name"), "Holdnavn", required=True)
+    days = parse_days(ctx.body.get("days"))
+    ctx.conn.execute("UPDATE teams SET name=?, days=? WHERE id=?", (name, days, int(tid)))
+    return {"ok": True}
+
+
+def r_member_role(ctx, tid, uid):
+    need_manage(ctx, tid)
+    role = ctx.body.get("role")
+    if role not in ("admin", "member"):
+        raise ApiError(400, "Ugyldig rolle")
+    cur = ctx.conn.execute("SELECT role FROM memberships WHERE team_id=? AND user_id=?", (int(tid), int(uid))).fetchone()
+    if not cur:
+        raise ApiError(404, "Medlemmet findes ikke")
+    if cur["role"] == "admin" and role != "admin" and last_team_admin(ctx.conn, tid):
+        raise ApiError(400, "Holdet skal have mindst én holdadministrator")
+    ctx.conn.execute("UPDATE memberships SET role=? WHERE team_id=? AND user_id=?", (role, int(tid), int(uid)))
+    return {"ok": True}
+
+
+def last_team_admin(conn, tid):
+    return conn.execute("SELECT COUNT(*) FROM memberships WHERE team_id=? AND role='admin'", (int(tid),)).fetchone()[0] <= 1
+
+
+def r_member_remove(ctx, tid, uid):
+    uid = int(uid)
+    if uid != ctx.user["id"]:
+        need_manage(ctx, tid)
+    else:
+        team_row(ctx, tid)
+    cur = ctx.conn.execute("SELECT role FROM memberships WHERE team_id=? AND user_id=?", (int(tid), uid)).fetchone()
+    if not cur:
+        raise ApiError(404, "Medlemmet findes ikke")
+    if cur["role"] == "admin" and last_team_admin(ctx.conn, tid):
+        raise ApiError(400, "Holdet skal have mindst én holdadministrator")
+    ctx.conn.execute("DELETE FROM memberships WHERE team_id=? AND user_id=?", (int(tid), uid))
+    ctx.conn.execute("DELETE FROM user_children WHERE user_id=? AND child_id IN (SELECT id FROM children WHERE team_id=?)",
+                     (uid, int(tid)))
+    ctx.conn.execute("DELETE FROM cars WHERE team_id=? AND user_id=?", (int(tid), uid))
+    return {"ok": True}
+
+
+def r_add_children(ctx, tid):
+    need_manage(ctx, tid)
+    names = [clean_name(n, "Navn", 40) for n in re.split(r"[,\n;]", str(ctx.body.get("names", "")))]
+    names = [n for n in names if n]
+    if not names:
+        raise ApiError(400, "Skriv mindst ét navn")
+    for n in names:
+        ctx.conn.execute("INSERT OR IGNORE INTO children(team_id,name) VALUES (?,?)", (int(tid), n))
+    return {"ok": True}
+
+
+def r_del_child(ctx, tid, cid):
+    need_manage(ctx, tid)
+    ctx.conn.execute("DELETE FROM children WHERE id=? AND team_id=?", (int(cid), int(tid)))
+    return {"ok": True}
+
+
+def r_my_children(ctx, tid):
+    need_member(ctx, tid)
+    ids = ctx.body.get("child_ids")
+    if not isinstance(ids, list):
+        raise ApiError(400, "Ugyldigt valg")
+    valid = {r["id"] for r in ctx.conn.execute("SELECT id FROM children WHERE team_id=?", (int(tid),))}
+    chosen = {as_int(i, "Barn", 1, 10**9) for i in ids} & valid
+    ctx.conn.execute("DELETE FROM user_children WHERE user_id=? AND child_id IN (SELECT id FROM children WHERE team_id=?)",
+                     (ctx.user["id"], int(tid)))
+    for c in chosen:
+        ctx.conn.execute("INSERT INTO user_children(user_id,child_id) VALUES (?,?)", (ctx.user["id"], c))
+    return {"ok": True}
+
+
+# ---------- ugeplan ----------
+def r_week(ctx, tid, week):
+    team, role = need_member(ctx, tid)
+    if not WEEK_RE.match(week):
+        raise ApiError(400, "Ugyldig uge")
+    conn = ctx.conn
+    parents = {}
+    for r in conn.execute("SELECT uc.child_id, uc.user_id FROM user_children uc JOIN children c ON c.id=uc.child_id "
+                          "WHERE c.team_id=?", (team["id"],)):
+        parents.setdefault(r["child_id"], []).append(r["user_id"])
+    children = [{"id": r["id"], "name": r["name"], "parents": parents.get(r["id"], [])}
+                for r in conn.execute("SELECT id,name FROM children WHERE team_id=? ORDER BY name COLLATE NOCASE", (team["id"],))]
+    cars = []
+    for c in conn.execute("SELECT c.*, u.name AS driver, v.name AS vehicle, v.capacity FROM cars c "
+                          "JOIN users u ON u.id=c.user_id JOIN vehicles v ON v.id=c.vehicle_id "
+                          "WHERE c.team_id=? AND c.week=? ORDER BY c.id", (team["id"], week)):
+        cars.append({"id": c["id"], "day": c["day"], "dir": c["dir"], "user_id": c["user_id"],
+                     "driver": c["driver"] or "?", "vehicle_id": c["vehicle_id"], "vehicle": c["vehicle"],
+                     "capacity": c["capacity"], "seats": c["seats"], "note": c["note"],
+                     "riders": [r["child_id"] for r in conn.execute(
+                         "SELECT child_id FROM riders WHERE car_id=? ORDER BY rowid", (c["id"],))]})
+    members = [{"id": r["id"], "name": r["name"] or r["email"].split("@")[0], "role": r["role"],
+                "invited": r["pw_hash"] is None, "email": r["email"] if role == "admin" else None}
+               for r in conn.execute(
+                   "SELECT u.id,u.name,u.email,u.pw_hash,m.role FROM memberships m JOIN users u ON u.id=m.user_id "
+                   "WHERE m.team_id=? ORDER BY u.name COLLATE NOCASE", (team["id"],))]
+    return {"team": {"id": team["id"], "name": team["name"], "days": days_list(team["days"]), "role": role},
+            "children": children, "cars": cars, "members": members}
+
+
+def r_upsert_car(ctx, tid):
+    team, _ = need_member(ctx, tid)
+    b = ctx.body
+    week = str(b.get("week", ""))
+    if not WEEK_RE.match(week):
+        raise ApiError(400, "Ugyldig uge")
+    day = as_int(b.get("day"), "Dag", 0, 6)
+    if day not in days_list(team["days"]):
+        raise ApiError(400, "Holdet kører ikke den dag")
+    if b.get("dir") not in DIRS:
+        raise ApiError(400, "Ugyldig retning")
+    veh = ctx.conn.execute("SELECT * FROM vehicles WHERE id=? AND user_id=?",
+                           (as_int(b.get("vehicle_id"), "Bil", 1, 10**9), ctx.user["id"])).fetchone()
+    if not veh:
+        raise ApiError(404, "Du har ikke den bil. Opret den under Mine biler.")
+    seats = as_int(b.get("seats"), "Antal pladser", 1, 8)
+    if seats > veh["capacity"]:
+        raise ApiError(400, f"{veh['name']} har kun plads til {veh['capacity']}")
+    note = " ".join(str(b.get("note", "")).split())[:200]
+    ex = ctx.conn.execute("SELECT id FROM cars WHERE team_id=? AND week=? AND day=? AND dir=? AND vehicle_id=?",
+                          (team["id"], week, day, b["dir"], veh["id"])).fetchone()
+    if ex:
+        n = ctx.conn.execute("SELECT COUNT(*) FROM riders WHERE car_id=?", (ex["id"],)).fetchone()[0]
+        if seats < n:
+            raise ApiError(400, f"Der er allerede {n} med i bilen")
+        ctx.conn.execute("UPDATE cars SET seats=?, note=? WHERE id=?", (seats, note, ex["id"]))
+        return {"id": ex["id"]}
+    cur = ctx.conn.execute("INSERT INTO cars(team_id,week,day,dir,user_id,vehicle_id,seats,note) VALUES (?,?,?,?,?,?,?,?)",
+                           (team["id"], week, day, b["dir"], ctx.user["id"], veh["id"], seats, note))
+    return {"id": cur.lastrowid}
+
+
+def car_in_team(ctx, tid, car_id):
+    car = ctx.conn.execute("SELECT * FROM cars WHERE id=? AND team_id=?", (int(car_id), int(tid))).fetchone()
     if not car:
         raise ApiError(404, "Bilen findes ikke")
-    child = child_or_404(conn, as_int(body.get("child_id"), "Barn", 1, 10**9))
-    if conn.execute(
-        "SELECT 1 FROM cars WHERE week=? AND day=? AND dir=? AND child_id=?",
-        (car["week"], car["day"], car["dir"], child["id"])).fetchone():
-        raise ApiError(400, f"{child['name']} kører selv den dag")
-    already = conn.execute(
-        "SELECT 1 FROM riders WHERE car_id=? AND child_id=?", (car["id"], child["id"])).fetchone()
-    if not already:
-        n = conn.execute("SELECT COUNT(*) FROM riders WHERE car_id=?", (car["id"],)).fetchone()[0]
+    return car
+
+
+def r_del_car(ctx, tid, car_id):
+    _, role = need_member(ctx, tid)
+    car = car_in_team(ctx, tid, car_id)
+    if car["user_id"] != ctx.user["id"] and role != "admin":
+        raise ApiError(403, "Kun chaufføren eller holdadministratoren kan fjerne bilen")
+    ctx.conn.execute("DELETE FROM cars WHERE id=?", (car["id"],))
+    return {"ok": True}
+
+
+def r_add_rider(ctx, tid, car_id):
+    need_member(ctx, tid)
+    car = car_in_team(ctx, tid, car_id)
+    cid = as_int(ctx.body.get("child_id"), "Barn", 1, 10**9)
+    child = ctx.conn.execute("SELECT * FROM children WHERE id=? AND team_id=?", (cid, int(tid))).fetchone()
+    if not child:
+        raise ApiError(404, "Barnet findes ikke")
+    if not ctx.conn.execute("SELECT 1 FROM riders WHERE car_id=? AND child_id=?", (car["id"], cid)).fetchone():
+        n = ctx.conn.execute("SELECT COUNT(*) FROM riders WHERE car_id=?", (car["id"],)).fetchone()[0]
         if n >= car["seats"]:
             raise ApiError(400, "Bilen er fuld")
-        conn.execute(
+        ctx.conn.execute(
             "DELETE FROM riders WHERE child_id=? AND car_id IN "
-            "(SELECT id FROM cars WHERE week=? AND day=? AND dir=?)",
-            (child["id"], car["week"], car["day"], car["dir"]))
-        conn.execute("INSERT INTO riders(car_id, child_id) VALUES (?,?)", (car["id"], child["id"]))
+            "(SELECT id FROM cars WHERE team_id=? AND week=? AND day=? AND dir=?)",
+            (cid, car["team_id"], car["week"], car["day"], car["dir"]))
+        ctx.conn.execute("INSERT INTO riders(car_id,child_id) VALUES (?,?)", (car["id"], cid))
     return {"ok": True}
 
 
-def r_del_rider(conn, body, car_id, child_id):
-    conn.execute("DELETE FROM riders WHERE car_id=? AND child_id=?", (int(car_id), int(child_id)))
+def r_del_rider(ctx, tid, car_id, child_id):
+    need_member(ctx, tid)
+    car = car_in_team(ctx, tid, car_id)
+    ctx.conn.execute("DELETE FROM riders WHERE car_id=? AND child_id=?", (car["id"], int(child_id)))
     return {"ok": True}
 
 
-def r_stats(conn, body):
-    rows = conn.execute("""
-        SELECT ch.id, ch.name,
-               (SELECT COUNT(*) FROM cars c WHERE c.child_id = ch.id) AS driven,
-               (SELECT COUNT(*) FROM riders r JOIN cars c ON c.id = r.car_id
-                 WHERE c.child_id = ch.id) AS carried,
-               (SELECT COUNT(*) FROM riders r WHERE r.child_id = ch.id) AS rode
-        FROM children ch ORDER BY ch.name COLLATE NOCASE""")
-    return [dict(r) for r in rows]
+def r_stats(ctx, tid):
+    team, _ = need_member(ctx, tid)
+    drivers = [dict(r) for r in ctx.conn.execute("""
+        SELECT COALESCE(NULLIF(u.name,''), u.email) AS name,
+               COUNT(c.id) AS driven,
+               (SELECT COUNT(*) FROM riders r JOIN cars c2 ON c2.id=r.car_id WHERE c2.user_id=u.id AND c2.team_id=m.team_id) AS carried
+        FROM memberships m JOIN users u ON u.id=m.user_id
+        LEFT JOIN cars c ON c.user_id=u.id AND c.team_id=m.team_id
+        WHERE m.team_id=? GROUP BY u.id ORDER BY name COLLATE NOCASE""", (team["id"],))]
+    kids = [dict(r) for r in ctx.conn.execute("""
+        SELECT ch.name, (SELECT COUNT(*) FROM riders r WHERE r.child_id=ch.id) AS rode
+        FROM children ch WHERE ch.team_id=? ORDER BY ch.name COLLATE NOCASE""", (team["id"],))]
+    return {"drivers": drivers, "children": kids}
+
+
+# ---------- administration (global) ----------
+def r_admin_overview(ctx):
+    conn = ctx.conn
+    teams = [dict(r) for r in conn.execute(
+        "SELECT t.id,t.name,(SELECT COUNT(*) FROM memberships WHERE team_id=t.id) AS members,"
+        "(SELECT COUNT(*) FROM children WHERE team_id=t.id) AS children FROM teams t ORDER BY t.name COLLATE NOCASE")]
+    users = []
+    for u in conn.execute("SELECT * FROM users ORDER BY name COLLATE NOCASE, email"):
+        users.append({"id": u["id"], "email": u["email"], "name": u["name"], "is_admin": bool(u["is_admin"]),
+                      "active": bool(u["active"]), "invited": u["pw_hash"] is None,
+                      "teams": [{"id": r["id"], "name": r["name"], "role": r["role"]} for r in conn.execute(
+                          "SELECT t.id,t.name,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
+                          "WHERE m.user_id=? ORDER BY t.name COLLATE NOCASE", (u["id"],))]})
+    return {"teams": teams, "users": users, "mail_configured": bool(SMTP_HOST), "base_url": BASE_URL}
+
+
+def r_admin_new_team(ctx):
+    name = clean_name(ctx.body.get("name"), "Holdnavn", required=True)
+    cur = ctx.conn.execute("INSERT INTO teams(name) VALUES (?)", (name,))
+    ctx.conn.execute("INSERT INTO memberships(team_id,user_id,role) VALUES (?,?,'admin')", (cur.lastrowid, ctx.user["id"]))
+    return {"id": cur.lastrowid}
+
+
+def r_admin_del_team(ctx, tid):
+    team_row(ctx, tid)
+    ctx.conn.execute("DELETE FROM teams WHERE id=?", (int(tid),))
+    return {"ok": True}
+
+
+def r_admin_user_update(ctx, uid):
+    u = ctx.conn.execute("SELECT * FROM users WHERE id=?", (int(uid),)).fetchone()
+    if not u:
+        raise ApiError(404, "Brugeren findes ikke")
+    active = bool(ctx.body.get("active", u["active"]))
+    is_admin = bool(ctx.body.get("is_admin", u["is_admin"]))
+    if u["id"] == ctx.user["id"] and (not active or not is_admin):
+        raise ApiError(400, "Du kan ikke fjerne dine egne administratorrettigheder")
+    if (u["is_admin"] and u["active"]) and not (active and is_admin) and count_admins(ctx.conn) <= 1:
+        raise ApiError(400, "Der skal være mindst én aktiv administrator")
+    ctx.conn.execute("UPDATE users SET active=?, is_admin=? WHERE id=?", (int(active), int(is_admin), u["id"]))
+    if not active:
+        ctx.conn.execute("DELETE FROM sessions WHERE user_id=?", (u["id"],))
+    return {"ok": True}
+
+
+def r_admin_user_delete(ctx, uid):
+    u = ctx.conn.execute("SELECT * FROM users WHERE id=?", (int(uid),)).fetchone()
+    if not u:
+        raise ApiError(404, "Brugeren findes ikke")
+    if u["id"] == ctx.user["id"]:
+        raise ApiError(400, "Du kan ikke slette dig selv")
+    if u["is_admin"] and u["active"] and count_admins(ctx.conn) <= 1:
+        raise ApiError(400, "Der skal være mindst én aktiv administrator")
+    ctx.conn.execute("DELETE FROM users WHERE id=?", (u["id"],))
+    return {"ok": True}
+
+
+def r_admin_user_link(ctx, uid):
+    u = ctx.conn.execute("SELECT * FROM users WHERE id=? AND active=1", (int(uid),)).fetchone()
+    if not u:
+        raise ApiError(404, "Brugeren findes ikke")
+    return issue_link(ctx, u)
+
+
+# ---------- routing ----------
+def _R(method, pattern, fn, auth="user"):
+    return (method, re.compile("^" + pattern + "$"), fn, auth)
 
 
 ROUTES = [
-    ("GET", re.compile(r"^/healthz$"), lambda conn, b: {"ok": True}),
-    ("GET", re.compile(r"^/api/children$"), r_children),
-    ("POST", re.compile(r"^/api/children$"), r_add_children),
-    ("DELETE", re.compile(r"^/api/children/(\d+)$"), r_del_child),
-    ("GET", re.compile(r"^/api/week/([\w-]+)$"), r_week),
-    ("POST", re.compile(r"^/api/cars$"), r_upsert_car),
-    ("DELETE", re.compile(r"^/api/cars/(\d+)$"), r_del_car),
-    ("POST", re.compile(r"^/api/cars/(\d+)/riders$"), r_add_rider),
-    ("DELETE", re.compile(r"^/api/cars/(\d+)/riders/(\d+)$"), r_del_rider),
-    ("GET", re.compile(r"^/api/stats$"), r_stats),
+    _R("GET", r"/api/healthz", lambda ctx: {"ok": True}, "public"),
+    _R("POST", r"/api/login", r_login, "public"),
+    _R("POST", r"/api/logout", r_logout, "public"),
+    _R("POST", r"/api/forgot", r_forgot, "public"),
+    _R("POST", r"/api/token-info", r_token_info, "public"),
+    _R("POST", r"/api/accept", r_accept, "public"),
+    _R("GET", r"/api/me", r_me),
+    _R("POST", r"/api/account", r_account),
+    _R("POST", r"/api/password", r_password),
+    _R("POST", r"/api/vehicles", r_vehicle_save),
+    _R("DELETE", r"/api/vehicles/(\d+)", r_vehicle_delete),
+    _R("POST", r"/api/teams/(\d+)", r_team_update),
+    _R("POST", r"/api/teams/(\d+)/invite", r_team_invite),
+    _R("POST", r"/api/teams/(\d+)/members/(\d+)", r_member_role),
+    _R("DELETE", r"/api/teams/(\d+)/members/(\d+)", r_member_remove),
+    _R("POST", r"/api/teams/(\d+)/children", r_add_children),
+    _R("DELETE", r"/api/teams/(\d+)/children/(\d+)", r_del_child),
+    _R("POST", r"/api/teams/(\d+)/mychildren", r_my_children),
+    _R("GET", r"/api/teams/(\d+)/week/([\w-]+)", r_week),
+    _R("POST", r"/api/teams/(\d+)/cars", r_upsert_car),
+    _R("DELETE", r"/api/teams/(\d+)/cars/(\d+)", r_del_car),
+    _R("POST", r"/api/teams/(\d+)/cars/(\d+)/riders", r_add_rider),
+    _R("DELETE", r"/api/teams/(\d+)/cars/(\d+)/riders/(\d+)", r_del_rider),
+    _R("GET", r"/api/teams/(\d+)/stats", r_stats),
+    _R("GET", r"/api/admin/overview", r_admin_overview, "admin"),
+    _R("POST", r"/api/admin/teams", r_admin_new_team, "admin"),
+    _R("DELETE", r"/api/admin/teams/(\d+)", r_admin_del_team, "admin"),
+    _R("POST", r"/api/admin/invite", r_admin_invite, "admin"),
+    _R("POST", r"/api/admin/users/(\d+)", r_admin_user_update, "admin"),
+    _R("DELETE", r"/api/admin/users/(\d+)", r_admin_user_delete, "admin"),
+    _R("POST", r"/api/admin/users/(\d+)/link", r_admin_user_link, "admin"),
 ]
+
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+}
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
+       "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -209,18 +883,26 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _send(self, code, obj=None, raw=None, ctype="application/json; charset=utf-8"):
+    def _send(self, code, obj=None, raw=None, ctype="application/json; charset=utf-8", cookies=(), secure=False):
         body = raw if raw is not None else json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if secure:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+        for c in cookies:
+            self.send_header("Set-Cookie", c)
         self.end_headers()
         self.wfile.write(body)
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        if n > 10_000:
+        if n > 20_000:
             raise ApiError(413, "For stor forespørgsel")
         if not n:
             return {}
@@ -232,18 +914,42 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "Ugyldig JSON")
         return data
 
+    def _csrf(self):
+        if self.headers.get("X-Requested-With") != "sk":
+            raise ApiError(403, "Ugyldig forespørgsel")
+        origin = self.headers.get("Origin")
+        if origin:
+            allowed = {urlparse(BASE_URL).netloc, self.headers.get("Host", "")}
+            if TRUST_PROXY and self.headers.get("X-Forwarded-Host"):
+                allowed.add(self.headers["X-Forwarded-Host"])
+            if urlparse(origin).netloc not in allowed:
+                raise ApiError(403, "Ugyldig oprindelse")
+
     def _dispatch(self, method):
         path = urlparse(self.path).path
         try:
-            for m, rx, fn in ROUTES:
-                mt = rx.match(path) if m == method else None
-                if mt:
+            if path.startswith("/api/"):
+                for m, rx, fn, auth in ROUTES:
+                    mt = rx.match(path) if m == method else None
+                    if not mt:
+                        continue
+                    if method != "GET":
+                        self._csrf()
                     body = self._body() if method == "POST" else {}
                     with closing(db()) as conn, conn:
-                        return self._send(200, fn(conn, body, *mt.groups()))
-            if method == "GET" and path in ("/", "/index.html"):
-                return self._send(200, raw=(STATIC / "index.html").read_bytes(),
-                                  ctype="text/html; charset=utf-8")
+                        ctx = Ctx(self, conn, body)
+                        if auth != "public":
+                            ctx.user = current_user(ctx)
+                            if not ctx.user:
+                                raise ApiError(401, "Du er ikke logget ind")
+                            if auth == "admin" and not ctx.user["is_admin"]:
+                                raise ApiError(403, "Kun for administratorer")
+                        res = fn(ctx, *mt.groups())
+                    return self._send(200, res, cookies=ctx.cookies, secure=ctx.secure)
+                raise ApiError(404, "Ikke fundet")
+            if method == "GET" and path in STATIC_FILES:
+                name, ctype = STATIC_FILES[path]
+                return self._send(200, raw=(STATIC / name).read_bytes(), ctype=ctype)
             raise ApiError(404, "Ikke fundet")
         except ApiError as e:
             self._send(e.code, {"error": e.msg})
@@ -261,7 +967,61 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
 
-if __name__ == "__main__":
+# ---------- opstart, backup, nødværktøj ----------
+def bootstrap_admin():
+    with closing(db()) as conn, conn:
+        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]:
+            return
+        if not ADMIN_EMAIL:
+            print("ADVARSEL: Ingen brugere og ADMIN_EMAIL er ikke sat – ingen kan logge ind.", flush=True)
+            return
+        if ADMIN_PASSWORD:
+            check_new_password(ADMIN_PASSWORD)
+            conn.execute("INSERT INTO users(email,name,pw_hash,is_admin,created_at) VALUES (?,?,?,1,?)",
+                         (ADMIN_EMAIL, "Administrator", hash_pw(ADMIN_PASSWORD), now()))
+            print(f"Administrator {ADMIN_EMAIL} oprettet med ADMIN_PASSWORD.", flush=True)
+        else:
+            cur = conn.execute("INSERT INTO users(email,name,is_admin,created_at) VALUES (?,?,1,?)",
+                               (ADMIN_EMAIL, "Administrator", now()))
+            token = make_token(conn, cur.lastrowid, "invite", INVITE_SECONDS)
+            print(f"Administrator {ADMIN_EMAIL} oprettet. Opret adgangskode her (gælder 7 dage):\n"
+                  f"  {BASE_URL}/#invite={token}", flush=True)
+
+
+def backup_loop():
+    while True:
+        try:
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            files = sorted(BACKUP_DIR.glob("samkorsel-*.db"))
+            if not files or time.time() - files[-1].stat().st_mtime > 86000:
+                dst = BACKUP_DIR / time.strftime("samkorsel-%Y%m%d-%H%M%S.db")
+                with closing(sqlite3.connect(DB_PATH)) as src, closing(sqlite3.connect(dst)) as out:
+                    src.backup(out)
+                for old in sorted(BACKUP_DIR.glob("samkorsel-*.db"))[:-BACKUP_KEEP]:
+                    old.unlink()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(3600)
+
+
+def cli_reset_link(email):
+    """docker exec samkorsel python server.py --reset-link mail@example.com"""
     init_db()
-    print(f"Samkørsel kører på port {PORT}, data i {DATA_DIR}", flush=True)
+    with closing(db()) as conn, conn:
+        u = conn.execute("SELECT * FROM users WHERE email=?", (email.strip().lower(),)).fetchone()
+        if not u:
+            sys.exit("Ingen bruger med den e-mail")
+        purpose = "reset" if u["pw_hash"] else "invite"
+        t = make_token(conn, u["id"], purpose, INVITE_SECONDS)
+        print(f"{BASE_URL}/#{purpose}={t}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--reset-link":
+        cli_reset_link(sys.argv[2])
+        sys.exit(0)
+    init_db()
+    bootstrap_admin()
+    threading.Thread(target=backup_loop, daemon=True).start()
+    print(f"Samkørsel kører på port {PORT}, data i {DATA_DIR}, adresse {BASE_URL}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

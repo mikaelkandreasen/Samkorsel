@@ -1,12 +1,27 @@
+# Samkørsel – kører på NUC10 (192.168.1.212) på port 666.
+# Reverse proxy: https://samkorsel.saem.dk  ->  http://192.168.1.212:666
+# Variabler sættes i Dockhand (Environment) eller i en .env ved siden af denne fil.
 services:
   samkorsel:
     build: .
     container_name: samkorsel
     restart: unless-stopped
     ports:
-      - "8085:8080"   # skift venstre side, hvis porten er optaget
+      - "666:8080"
     environment:
       TZ: Europe/Copenhagen
+      BASE_URL: ${BASE_URL:-https://samkorsel.saem.dk}
+      TRUST_PROXY: "1"
+      # Første opstart (tom database): opretter administratoren.
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # Mail til invitationer (valgfrit – uden mail vises linket til administratoren)
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
     volumes:
       - samkorsel-data:/data
 
