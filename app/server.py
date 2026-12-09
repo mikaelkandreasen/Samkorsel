@@ -135,6 +135,22 @@ CREATE TABLE IF NOT EXISTS riders (
     PRIMARY KEY (car_id, child_id)
 );
 CREATE INDEX IF NOT EXISTS idx_cars_week ON cars(team_id, week);
+-- Fast ugentligt behov for kørsel pr. barn (dag + retning)
+CREATE TABLE IF NOT EXISTS child_needs (
+    child_id INTEGER NOT NULL REFERENCES children(id) ON DELETE CASCADE,
+    day      INTEGER NOT NULL CHECK (day BETWEEN 0 AND 6),
+    dir      TEXT NOT NULL CHECK (dir IN ('aflever','hent')),
+    PRIMARY KEY (child_id, day, dir)
+);
+-- Undtagelser for en bestemt uge: needed=1 tilføjer behov, needed=0 fjerner det
+CREATE TABLE IF NOT EXISTS need_overrides (
+    child_id INTEGER NOT NULL REFERENCES children(id) ON DELETE CASCADE,
+    week     TEXT NOT NULL,
+    day      INTEGER NOT NULL CHECK (day BETWEEN 0 AND 6),
+    dir      TEXT NOT NULL CHECK (dir IN ('aflever','hent')),
+    needed   INTEGER NOT NULL,
+    PRIMARY KEY (child_id, week, day, dir)
+);
 """
 
 
@@ -161,9 +177,15 @@ def init_db():
         if "children" in tables and "teams" not in tables:
             DB_PATH.rename(DATA_DIR / f"samkorsel.v1-{int(time.time())}.db")
     with closing(db()) as conn, conn:
+        had_needs = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name='child_needs'").fetchone())
         conn.executescript(SCHEMA)
         if "phone" not in {r["name"] for r in conn.execute("PRAGMA table_info(users)")}:
             conn.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+        if "weeks" not in {r["name"] for r in conn.execute("PRAGMA table_info(teams)")}:
+            conn.execute("ALTER TABLE teams ADD COLUMN weeks TEXT NOT NULL DEFAULT ''")
+        if not had_needs:  # opgradering: eksisterende børn får behov alle dage, begge retninger
+            for c in conn.execute("SELECT id FROM children").fetchall():
+                add_default_needs(conn, c["id"])
         conn.execute("PRAGMA journal_mode = WAL")
 
 
@@ -321,6 +343,48 @@ def parse_days(v):
 
 def days_list(s):
     return [int(x) for x in s.split(",") if x != ""]
+
+
+def add_default_needs(conn, child_id):
+    for day in range(7):
+        for d in DIRS:
+            conn.execute("INSERT OR IGNORE INTO child_needs(child_id,day,dir) VALUES (?,?,?)", (child_id, day, d))
+
+
+def week_key(v, label="Uge"):
+    v = str(v or "")
+    if not WEEK_RE.match(v):
+        raise ApiError(400, f"{label} er ugyldig")
+    return v
+
+
+def parse_weeks(v):
+    """Liste af {"from": "ÅÅÅÅ-Wuu", "to": ...} -> normaliseret tekst. Tom liste = holdet kører alle uger."""
+    if not isinstance(v, list) or len(v) > 100:
+        raise ApiError(400, "Ugerne er ugyldige")
+    ranges = set()
+    for r in v:
+        if not isinstance(r, dict):
+            raise ApiError(400, "Ugerne er ugyldige")
+        a, b = week_key(r.get("from")), week_key(r.get("to"))
+        if a > b:
+            raise ApiError(400, "Første uge skal ligge før sidste uge")
+        ranges.add((a, b))
+    return ",".join(a if a == b else f"{a}:{b}" for a, b in sorted(ranges))
+
+
+def weeks_list(s):
+    out = []
+    for part in (s or "").split(","):
+        if part:
+            a, _, b = part.partition(":")
+            out.append({"from": a, "to": b or a})
+    return out
+
+
+def week_active(s, week):
+    rs = weeks_list(s)
+    return not rs or any(r["from"] <= week <= r["to"] for r in rs)
 
 
 def make_token(conn, user_id, purpose, ttl):
@@ -607,6 +671,8 @@ def r_team_update(ctx, tid):
     need_manage(ctx, tid)
     name = clean_name(ctx.body.get("name"), "Holdnavn", required=True)
     days = parse_days(ctx.body.get("days"))
+    if "weeks" in ctx.body:
+        ctx.conn.execute("UPDATE teams SET weeks=? WHERE id=?", (parse_weeks(ctx.body["weeks"]), int(tid)))
     ctx.conn.execute("UPDATE teams SET name=?, days=? WHERE id=?", (name, days, int(tid)))
     return {"ok": True}
 
@@ -657,7 +723,9 @@ def r_add_children(ctx, tid):
         if len(n.split()) < 2:
             raise ApiError(400, f"Skriv både fornavn og efternavn: {n}")
     for n in names:
-        ctx.conn.execute("INSERT OR IGNORE INTO children(team_id,name) VALUES (?,?)", (int(tid), n))
+        cur = ctx.conn.execute("INSERT OR IGNORE INTO children(team_id,name) VALUES (?,?)", (int(tid), n))
+        if cur.rowcount:  # nyt barn: behov for kørsel alle holdets dage som udgangspunkt
+            add_default_needs(ctx.conn, cur.lastrowid)
     return {"ok": True}
 
 
@@ -707,8 +775,161 @@ def r_week(ctx, tid, week):
                for r in conn.execute(
                    "SELECT u.id,u.name,u.email,u.phone,u.pw_hash,m.role FROM memberships m JOIN users u ON u.id=m.user_id "
                    "WHERE m.team_id=? ORDER BY u.name COLLATE NOCASE", (team["id"],))]
-    return {"team": {"id": team["id"], "name": team["name"], "days": days_list(team["days"]), "role": role},
-            "children": children, "cars": cars, "members": members}
+    needs = [{"child_id": c, "day": d, "dir": r} for c, d, r in sorted(effective_needs(conn, team, week))]
+    standing = {}
+    for r in conn.execute("SELECT n.child_id,n.day,n.dir FROM child_needs n JOIN children c ON c.id=n.child_id "
+                          "WHERE c.team_id=? ORDER BY n.day,n.dir", (team["id"],)):
+        standing.setdefault(r["child_id"], []).append({"day": r["day"], "dir": r["dir"]})
+    return {"team": {"id": team["id"], "name": team["name"], "days": days_list(team["days"]), "role": role,
+                     "weeks": weeks_list(team["weeks"]), "active": week_active(team["weeks"], week)},
+            "children": children, "cars": cars, "members": members, "needs": needs, "standing": standing}
+
+
+def effective_needs(conn, team, week):
+    """Mængde af (barn, dag, retning), der har behov for kørsel i den uge: fast mønster + ugens undtagelser."""
+    if not week_active(team["weeks"], week):
+        return set()
+    days = set(days_list(team["days"]))
+    needs = {(r["child_id"], r["day"], r["dir"]) for r in conn.execute(
+        "SELECT n.child_id,n.day,n.dir FROM child_needs n JOIN children c ON c.id=n.child_id WHERE c.team_id=?",
+        (team["id"],))}
+    for r in conn.execute("SELECT o.* FROM need_overrides o JOIN children c ON c.id=o.child_id "
+                          "WHERE c.team_id=? AND o.week=?", (team["id"], week)):
+        key = (r["child_id"], r["day"], r["dir"])
+        needs.add(key) if r["needed"] else needs.discard(key)
+    return {n for n in needs if n[1] in days}
+
+
+def may_edit_child(ctx, role, cid):
+    """Forældre til barnet og holdadministratorer må ændre barnets behov."""
+    return role == "admin" or bool(ctx.conn.execute(
+        "SELECT 1 FROM user_children WHERE user_id=? AND child_id=?", (ctx.user["id"], int(cid))).fetchone())
+
+
+def child_in_team(ctx, tid, cid):
+    child = ctx.conn.execute("SELECT * FROM children WHERE id=? AND team_id=?", (int(cid), int(tid))).fetchone()
+    if not child:
+        raise ApiError(404, "Barnet findes ikke")
+    return child
+
+
+def r_child_needs(ctx, tid, cid):
+    """Sæt barnets faste behov (hvilke dage/retninger barnet normalt skal have kørsel)."""
+    _, role = need_member(ctx, tid)
+    child_in_team(ctx, tid, cid)
+    if not may_edit_child(ctx, role, cid):
+        raise ApiError(403, "Kun barnets forældre og holdadministratorer kan ændre behovet")
+    slots = ctx.body.get("slots")
+    if not isinstance(slots, list) or len(slots) > 14:
+        raise ApiError(400, "Ugyldigt valg")
+    chosen = set()
+    for sl in slots:
+        if not isinstance(sl, dict) or sl.get("dir") not in DIRS:
+            raise ApiError(400, "Ugyldigt valg")
+        chosen.add((as_int(sl.get("day"), "Dag", 0, 6), sl["dir"]))
+    ctx.conn.execute("DELETE FROM child_needs WHERE child_id=?", (int(cid),))
+    for day, d in sorted(chosen):
+        ctx.conn.execute("INSERT INTO child_needs(child_id,day,dir) VALUES (?,?,?)", (int(cid), day, d))
+    return {"ok": True}
+
+
+def r_week_need(ctx, tid):
+    """Behov for kørsel for ét barn i én bestemt uge (undtagelse fra det faste mønster)."""
+    team, role = need_member(ctx, tid)
+    b = ctx.body
+    week = week_key(b.get("week"))
+    cid = as_int(b.get("child_id"), "Barn", 1, 10**9)
+    child_in_team(ctx, tid, cid)
+    if not may_edit_child(ctx, role, cid):
+        raise ApiError(403, "Kun barnets forældre og holdadministratorer kan ændre behovet")
+    day = as_int(b.get("day"), "Dag", 0, 6)
+    if day not in days_list(team["days"]):
+        raise ApiError(400, "Holdet kører ikke den dag")
+    if b.get("dir") not in DIRS:
+        raise ApiError(400, "Ugyldig retning")
+    if not week_active(team["weeks"], week):
+        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
+    needed = 1 if b.get("needed") else 0
+    standing = bool(ctx.conn.execute("SELECT 1 FROM child_needs WHERE child_id=? AND day=? AND dir=?",
+                                     (cid, day, b["dir"])).fetchone())
+    if standing == bool(needed):  # samme som det faste mønster: ingen undtagelse nødvendig
+        ctx.conn.execute("DELETE FROM need_overrides WHERE child_id=? AND week=? AND day=? AND dir=?",
+                         (cid, week, day, b["dir"]))
+    else:
+        ctx.conn.execute("INSERT OR REPLACE INTO need_overrides(child_id,week,day,dir,needed) VALUES (?,?,?,?,?)",
+                         (cid, week, day, b["dir"], needed))
+    return {"ok": True}
+
+
+def allocate_slot(conn, team, week, day, dr, needing, names, parents):
+    """Placér børn med behov, der endnu ikke sidder i en bil. Flytter aldrig børn, der allerede er placeret."""
+    cars = []
+    for c in conn.execute("SELECT id,user_id,seats FROM cars WHERE team_id=? AND week=? AND day=? AND dir=? ORDER BY id",
+                          (team["id"], week, day, dr)):
+        n = conn.execute("SELECT COUNT(*) FROM riders WHERE car_id=?", (c["id"],)).fetchone()[0]
+        cars.append({"id": c["id"], "user": c["user_id"], "free": c["seats"] - n})
+    riding = {r["child_id"] for r in conn.execute(
+        "SELECT r.child_id FROM riders r JOIN cars c ON c.id=r.car_id "
+        "WHERE c.team_id=? AND c.week=? AND c.day=? AND c.dir=?", (team["id"], week, day, dr))}
+    todo = sorted((c for c in needing if c not in riding), key=lambda c: (names[c].lower(), c))
+    placed = 0
+
+    def put(cid, car):
+        nonlocal placed
+        conn.execute("INSERT INTO riders(car_id,child_id) VALUES (?,?)", (car["id"], cid))
+        car["free"] -= 1
+        placed += 1
+
+    # 1) børn i deres egen forælders bil
+    rest = []
+    for cid in todo:
+        own = next((c for c in cars if c["free"] > 0 and c["user"] in parents.get(cid, ())), None)
+        put(cid, own) if own else rest.append(cid)
+    # 2) resten: søskende/børn med samme forældre samles og lægges i den bil, hvor de passer bedst
+    groups = []
+    for cid in rest:
+        grp = next((g for g in groups if any(parents.get(cid, set()) & parents.get(o, set()) for o in g)), None)
+        grp.append(cid) if grp else groups.append([cid])
+    groups.sort(key=lambda g: (-len(g), names[g[0]].lower()))
+    for g in groups:
+        fits = [c for c in cars if c["free"] >= len(g)]
+        if fits:
+            car = min(fits, key=lambda c: (c["free"], c["id"]))
+            for cid in g:
+                put(cid, car)
+        else:
+            for cid in g:
+                open_cars = [c for c in cars if c["free"] > 0]
+                if open_cars:
+                    put(cid, max(open_cars, key=lambda c: (c["free"], -c["id"])))
+    return placed, len(todo) - placed
+
+
+def r_allocate(ctx, tid):
+    """Fordel automatisk børn med behov, der mangler plads, på ugens biler (hele ugen eller én dag/retning)."""
+    team, _ = need_member(ctx, tid)
+    week = week_key(ctx.body.get("week"))
+    if not week_active(team["weeks"], week):
+        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
+    day = ctx.body.get("day")
+    day = None if day in (None, "") else as_int(day, "Dag", 0, 6)
+    dr = ctx.body.get("dir") or None
+    if dr is not None and dr not in DIRS:
+        raise ApiError(400, "Ugyldig retning")
+    conn = ctx.conn
+    names = {r["id"]: r["name"] for r in conn.execute("SELECT id,name FROM children WHERE team_id=?", (team["id"],))}
+    parents = {}
+    for r in conn.execute("SELECT uc.child_id,uc.user_id FROM user_children uc JOIN children c ON c.id=uc.child_id "
+                          "WHERE c.team_id=?", (team["id"],)):
+        parents.setdefault(r["child_id"], set()).add(r["user_id"])
+    needs = effective_needs(conn, team, week)
+    placed = missing = 0
+    for d, r in sorted({(n[1], n[2]) for n in needs}):
+        if (day is not None and d != day) or (dr and r != dr):
+            continue
+        p, m = allocate_slot(conn, team, week, d, r, [n[0] for n in needs if n[1] == d and n[2] == r], names, parents)
+        placed, missing = placed + p, missing + m
+    return {"placed": placed, "missing": missing}
 
 
 def r_upsert_car(ctx, tid):
@@ -717,6 +938,8 @@ def r_upsert_car(ctx, tid):
     week = str(b.get("week", ""))
     if not WEEK_RE.match(week):
         raise ApiError(400, "Ugyldig uge")
+    if not week_active(team["weeks"], week):
+        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
     day = as_int(b.get("day"), "Dag", 0, 6)
     if day not in days_list(team["days"]):
         raise ApiError(400, "Holdet kører ikke den dag")
@@ -887,6 +1110,9 @@ ROUTES = [
     _R("DELETE", r"/api/teams/(\d+)/members/(\d+)", r_member_remove),
     _R("POST", r"/api/teams/(\d+)/children", r_add_children),
     _R("DELETE", r"/api/teams/(\d+)/children/(\d+)", r_del_child),
+    _R("POST", r"/api/teams/(\d+)/children/(\d+)/needs", r_child_needs),
+    _R("POST", r"/api/teams/(\d+)/needs", r_week_need),
+    _R("POST", r"/api/teams/(\d+)/allocate", r_allocate),
     _R("POST", r"/api/teams/(\d+)/mychildren", r_my_children),
     _R("GET", r"/api/teams/(\d+)/week/([\w-]+)", r_week),
     _R("POST", r"/api/teams/(\d+)/cars", r_upsert_car),

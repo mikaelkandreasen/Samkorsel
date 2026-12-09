@@ -5,6 +5,20 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-09
+
+### Tilføjet
+- Behov for kørsel: børn har et fast behov (dage og retninger) og kan få en undtagelse for en enkelt uge. Ugeplanen viser, hvem der har plads, og hvem der mangler.
+- Automatisk fordeling af børn på ugens biler (hele ugen eller én dag/retning): eget barn i egen bil, søskende samles, pladser respekteres, eksisterende placeringer flyttes ikke.
+- Aktive uger pr. hold: holdet kan begrænses til bestemte uger. Inaktive uger viser en besked med genvej til forrige/næste aktive uge.
+- Nye API-endpoints: `POST /api/teams/{id}/needs`, `/children/{cid}/needs` og `/allocate`.
+
+### Rettet
+- Uge- og holdskift i ugeplanen blev nulstillet af adressen (`#team=…&week=…`), så knapperne ‹ og › ikke flyttede ugen. Adressen læses nu kun ved opstart.
+
+### Ændret
+- Eksisterende børn får ved opgradering behov for kørsel alle dage, så intet ændrer sig, før man selv justerer det.
+
 ## [1.1.2] - 2026-12-09
 
 ### Ændret

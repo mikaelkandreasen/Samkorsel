@@ -67,10 +67,15 @@ async function act(fn, okMsg){
 
 function applyMe(m){
   S.me = m.user; S.teams = m.teams; S.vehicles = m.vehicles;
-  const p = params();
-  const want = +p.get('team') || +localStorage.getItem('sk_team') || S.teamId;
+  // Adressen (#team=..&week=..) læses kun ved opstart; bagefter styrer brugerens valg i siden
+  let want = S.teamId;
+  if (!S.hashRead){
+    S.hashRead = true;
+    const p = params();
+    want = +p.get('team') || +localStorage.getItem('sk_team') || S.teamId;
+    if (/^\d{4}-W\d{2}$/.test(p.get('week') || '')) S.week = p.get('week');
+  }
   S.teamId = S.teams.some(t => t.id === want) ? want : (S.teams[0] && S.teams[0].id) || null;
-  if (/^\d{4}-W\d{2}$/.test(p.get('week') || '')) S.week = p.get('week');
 }
 async function loadMe(){ applyMe(await api('GET', '/api/me')); }
 async function loadTeam(){
@@ -101,7 +106,29 @@ const linkBox = l => l ? `<div class="linkbox"><div>${l.emailed ? `✅ Mail send
   <button type="button" data-act="dismisslink" class="link">Skjul</button></div></div>` : '';
 const sortMine = list => [...list].sort((a, b) => isMine(b) - isMine(a));
 const isMine = c => c.parents.includes(S.me.id) ? 1 : 0;
-const childOpts = list => sortMine(list).map(c => `<option value="${c.id}">${esc(c.name)}${isMine(c) ? ' (mit barn)' : ''}</option>`).join('');
+const childOpts = (list, needIds) => [...list].sort((a, b) => ((needIds ? needIds.has(b.id) - needIds.has(a.id) : 0) || isMine(b) - isMine(a)))
+  .map(c => `<option value="${c.id}">${esc(c.name)}${needIds && needIds.has(c.id) ? ' (behov)' : ''}${isMine(c) ? ' (mit barn)' : ''}</option>`).join('');
+const canEditChild = c => isTeamAdmin() || isMine(c);
+const wkNum = k => parseInt(k.slice(6), 10), wkYear = k => k.slice(0, 4);
+function fmtRange(r){
+  if (r.from === r.to) return `Uge ${wkNum(r.from)} ${wkYear(r.from)}`;
+  return wkYear(r.from) === wkYear(r.to) ? `Uge ${wkNum(r.from)}–${wkNum(r.to)} ${wkYear(r.from)}`
+    : `Uge ${wkNum(r.from)} ${wkYear(r.from)} – uge ${wkNum(r.to)} ${wkYear(r.to)}`;
+}
+function parseWeekInput(year, text){
+  const y = parseInt(year, 10);
+  if (!(y >= 2000 && y <= 2100)) throw new Error('Skriv et gyldigt år');
+  const out = [];
+  for (const part of String(text).split(/[,;\s]+/).filter(Boolean)){
+    const m = part.match(/^(\d{1,2})(?:[-–](\d{1,2}))?$/);
+    const a = m && +m[1], b = m && (m[2] ? +m[2] : +m[1]);
+    if (!m || a < 1 || b > 53 || a > b) throw new Error(`Ugyldig uge: ${part}`);
+    out.push({from: `${y}-W${String(a).padStart(2, '0')}`, to: `${y}-W${String(b).padStart(2, '0')}`});
+  }
+  if (!out.length) throw new Error('Skriv mindst én uge, fx 10-12, 15');
+  return out;
+}
+const saveWeeks = list => act(() => api('POST', `/api/teams/${S.teamId}`, {name: S.data.team.name, days: S.data.team.days, weeks: list}), 'Gemt');
 
 // ---------- login / invitation ----------
 function loginHTML(){
@@ -136,14 +163,22 @@ function acceptHTML(){
 function slotHTML(day, dir, label){
   const D = S.data, key = `s${day}-${dir}`;
   const cars = D.cars.filter(c => c.day === day && c.dir === dir);
-  const drivers = new Set(cars.map(c => c.user_id));
   const riding = new Set(cars.flatMap(c => c.riders));
   const byId = Object.fromEntries(D.children.map(c => [c.id, c]));
   const notRiding = D.children.filter(c => !riding.has(c.id));
-  const missing = notRiding.filter(c => !c.parents.some(p => drivers.has(p)));
+  const needIds = new Set(D.needs.filter(n => n.day === day && n.dir === dir).map(n => n.child_id));
+  const needing = D.children.filter(c => needIds.has(c.id));
+  const unplaced = needing.filter(c => !riding.has(c.id));
+  const freeSeats = cars.reduce((a, c) => a + c.seats - c.riders.length, 0);
   const usedVeh = new Set(cars.map(c => c.vehicle_id));
   const myFree = S.vehicles.filter(v => !usedVeh.has(v.id));
   let h = `<section class="slot"><h4>${label}</h4>`;
+  if (needing.length){
+    h += `<div class="need"><div class="needhead"><span><strong>${needing.length}</strong> har behov · ${needing.length - unplaced.length} har plads${unplaced.length ? ` · <span class="warntxt">${unplaced.length} mangler</span>` : ' ✓'}</span>
+      ${unplaced.length && freeSeats ? `<button type="button" class="small" data-act="alloc" data-day="${day}" data-dir="${dir}">Fordel automatisk</button>` : ''}</div>`;
+    if (unplaced.length) h += `<div class="chips">` + sortMine(unplaced).map(c => `<span class="chip warn">${childBtn(c, 'chipname')}${canEditChild(c) ? `<button type="button" class="x" title="Behøver ikke kørsel i denne uge" data-act="noneed" data-child="${c.id}" data-day="${day}" data-dir="${dir}">×</button>` : ''}</span>`).join('') + `</div>`;
+    h += `</div>`;
+  } else h += `<p class="muted">Ingen børn har behov for kørsel</p>`;
   if (!cars.length) h += `<p class="muted">Ingen biler endnu</p>`;
   for (const c of cars){
     const left = c.seats - c.riders.length, mine = c.user_id === S.me.id;
@@ -156,7 +191,7 @@ function slotHTML(day, dir, label){
     if (c.riders.length) h += `<div class="chips">` + c.riders.map(r =>
       `<span class="chip${byId[r] && isMine(byId[r]) ? ' mine' : ''}">${byId[r] ? childBtn(byId[r], 'chipname') : '?'}<button type="button" class="x" title="Fjern fra bilen" data-act="delrider" data-car="${c.id}" data-child="${r}">×</button></span>`).join('') + `</div>`;
     if (left > 0 && notRiding.length)
-      h += `<form class="inline" data-form="addrider" data-car="${c.id}"><select name="child">${childOpts(notRiding)}</select><button class="primary">Kør med</button></form>`;
+      h += `<form class="inline" data-form="addrider" data-car="${c.id}"><select name="child">${childOpts(notRiding, needIds)}</select><button class="primary">Kør med</button></form>`;
     if (mine){
       const k = key + '-e' + c.id;
       h += `<details class="add" data-key="${k}"${openKeys.has(k) ? ' open' : ''}><summary>Ændr pladser</summary>
@@ -165,8 +200,12 @@ function slotHTML(day, dir, label){
     }
     h += `</div>`;
   }
-  if (cars.length && missing.length)
-    h += `<div class="muted">Mangler plads:</div><div class="chips">` + sortMine(missing).map(c => childBtn(c, 'chip plain warn chipname')).join('') + `</div>`;
+  const addable = D.children.filter(c => !needIds.has(c.id) && canEditChild(c));
+  if (addable.length){
+    const nk = key + '-n';
+    h += `<details class="add" data-key="${nk}"${openKeys.has(nk) ? ' open' : ''}><summary>+ Behov for kørsel</summary>
+      <form class="inline" data-form="addneed" data-day="${day}" data-dir="${dir}"><select name="child">${childOpts(addable)}</select><button class="primary">Tilføj</button></form></details>`;
+  }
   h += `<details class="add" data-key="${key}"${openKeys.has(key) ? ' open' : ''}><summary>+ Jeg kan køre</summary>`;
   if (!S.vehicles.length) h += `<p class="muted">Du har ingen biler endnu.</p><button type="button" data-act="goacct">Opret din bil</button>`;
   else if (!myFree.length) h += `<p class="muted">Alle dine biler er allerede med.</p>`;
@@ -178,6 +217,14 @@ function slotHTML(day, dir, label){
   return h + `</details></section>`;
 }
 
+function needsForm(c, D){
+  const st = new Set((D.standing[c.id] || []).map(x => `${x.day}-${x.dir}`)), k = 'n-' + c.id;
+  return `<details class="add" data-key="${k}"${openKeys.has(k) ? ' open' : ''}><summary>${esc(c.name)} – fast behov</summary>
+    <form class="form" data-form="childneeds" data-child="${c.id}"><table><tr><th></th><th>Afleveres</th><th>Hentes</th></tr>` +
+    D.team.days.map(i => `<tr><td>${DAYS[i]}</td>` + ['aflever', 'hent'].map(dir =>
+      `<td><input type="checkbox" name="n${i}-${dir}" ${st.has(i + '-' + dir) ? 'checked' : ''}></td>`).join('') + `</tr>`).join('') +
+    `</table><button class="primary">Gem</button></form></details>`;
+}
 function childrenPanel(D){
   const mine = D.children.filter(c => isMine(c));
   let h = `<details class="panel" data-key="p-children"${openKeys.has('p-children') ? ' open' : ''}><summary>Børn</summary>`;
@@ -185,6 +232,9 @@ function childrenPanel(D){
   else h += `<form class="form" data-form="mychildren"><div class="hint">Vælg dine egne børn, så de bliver markeret i ugeplanen.</div>` +
     D.children.map(c => `<label class="check"><input type="checkbox" name="c${c.id}" ${isMine(c) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') +
     `<button class="primary">Gem mine børn</button></form>`;
+  const editable = D.children.filter(canEditChild);
+  if (editable.length) h += `<hr><div class="hint">Behov for kørsel: vælg de dage og retninger, barnet normalt skal have kørsel. Nye børn starter med alle dage. Enkelte uger ændres i ugeplanen.</div>` +
+    editable.map(c => needsForm(c, D)).join('');
   if (isTeamAdmin()) h += `<hr><form class="row" data-form="addchildren"><label>Tilføj børn – fornavn og efternavn (flere adskilles med komma)<input name="names" placeholder="Ida Nielsen, Agnes Holm" required></label><button class="primary">Tilføj</button></form>
     <div class="chips">` + D.children.map(c => `<span class="chip">${childBtn(c, 'chipname')}<button type="button" class="x" title="Fjern barn" data-act="delchild" data-id="${c.id}" data-name="${esc(c.name)}">×</button></span>`).join('') + `</div>`;
   return h + `</details>`;
@@ -214,7 +264,13 @@ function settingsPanel(D){
     <form class="form" data-form="teamsettings"><label>Holdnavn<input name="name" value="${esc(D.team.name)}" maxlength="60" required></label>
     <div class="hint">Ugedage med samkørsel</div><div class="chips">` +
     DAYS.map((d, i) => `<label class="check"><input type="checkbox" name="d${i}" ${D.team.days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('') +
-    `</div><button class="primary">Gem</button></form></details>`;
+    `</div><button class="primary">Gem</button></form>
+    <hr><div class="hint">Aktive uger: hvilke uger holdet/aktiviteten kører. Uden valg kører holdet alle uger.</div>` +
+    (D.team.weeks.length ? `<div class="chips">` + D.team.weeks.map((r, i) =>
+      `<span class="chip">${esc(fmtRange(r))}<button type="button" class="x" title="Fjern" data-act="delrange" data-i="${i}">×</button></span>`).join('') + `</div>
+      <button type="button" data-act="allweeks">Kør alle uger igen</button>` : `<p class="muted">Holdet kører alle uger.</p>`) +
+    `<form class="row" data-form="addweeks"><label>År<input name="year" type="number" min="2000" max="2100" value="${wkYear(S.week)}" required></label>
+      <label>Uger (fx 10-12, 15)<input name="weeks" placeholder="10-12, 15" required></label><button class="primary">Tilføj uger</button></form></details>`;
 }
 
 function teamHTML(){
@@ -222,7 +278,21 @@ function teamHTML(){
   const D = S.data;
   if (!D) return `<div class="empty">Henter …</div>`;
   const todayKey = isoWeekKey(new Date()), todayIdx = (new Date().getDay() + 6) % 7;
-  let h = `<div class="grid">` + D.team.days.map(i => `<div class="day${S.week === todayKey && i === todayIdx ? ' today' : ''}">
+  if (!D.team.active){
+    const nextR = D.team.weeks.filter(r => r.from > S.week).sort((a, b) => a.from < b.from ? -1 : 1)[0];
+    const prevR = D.team.weeks.filter(r => r.to < S.week).sort((a, b) => a.to < b.to ? 1 : -1)[0];
+    return `<div class="card empty"><strong>${esc(D.team.name)}</strong> har ingen aktivitet i uge ${wkNum(S.week)}.<br><br>
+      ${prevR ? `<button type="button" data-act="gowk" data-week="${prevR.to}">← Forrige aktive uge (${wkNum(prevR.to)})</button> ` : ''}
+      ${nextR ? `<button type="button" data-act="gowk" data-week="${nextR.from}">Næste aktive uge (${wkNum(nextR.from)}) →</button> ` : ''}
+      ${!prevR && !nextR ? 'Der er ikke flere aktive uger.<br><br>' : ''}
+      ${isTeamAdmin() ? `<br><br><button type="button" class="primary" data-act="addthisweek">Tilføj uge ${wkNum(S.week)}</button>` : ''}</div>
+      <div class="panels">${childrenPanel(D)}${membersPanel(D)}${isTeamAdmin() ? settingsPanel(D) : ''}</div>`;
+  }
+  const rideKey = new Set(D.cars.flatMap(c => c.riders.map(r => `${r}-${c.day}-${c.dir}`)));
+  const total = D.needs.length, got = D.needs.filter(n => rideKey.has(`${n.child_id}-${n.day}-${n.dir}`)).length;
+  let h = total ? `<div class="summary"><span><strong>${total}</strong> behov for kørsel i ugen · ${got} har plads${total > got ? ` · <span class="warntxt">${total - got} mangler</span>` : ' ✓'}</span>
+    ${total > got && D.cars.length ? `<button type="button" class="primary small" data-act="allocweek">Fordel automatisk</button>` : ''}</div>` : '';
+  h += `<div class="grid">` + D.team.days.map(i => `<div class="day${S.week === todayKey && i === todayIdx ? ' today' : ''}">
     <h3>${DAYS[i]}<small>${fmtDay(dayDate(S.week, i))}</small></h3>${DIRS.map(([dir, label]) => slotHTML(i, dir, label)).join('')}</div>`).join('') + `</div>`;
   h += `<div class="panels">${childrenPanel(D)}${membersPanel(D)}${statsPanel()}${isTeamAdmin() ? settingsPanel(D) : ''}</div>`;
   return h;
@@ -342,6 +412,13 @@ document.addEventListener('click', e => {
     case 'copy': return navigator.clipboard.writeText(d.text).then(() => toast('Link kopieret', true), () => toast('Kunne ikke kopiere – markér linket manuelt'));
     case 'dismisslink': S.link = null; return render();
     case 'delcar': if (confirmed('Fjern denne bil og dens passagerer?')) act(() => api('DELETE', `/api/teams/${t}/cars/${d.id}`)); return;
+    case 'alloc': return act(async () => allocMsg(await api('POST', `/api/teams/${t}/allocate`, {week: S.week, day: +d.day, dir: d.dir})));
+    case 'allocweek': return act(async () => allocMsg(await api('POST', `/api/teams/${t}/allocate`, {week: S.week})));
+    case 'noneed': return act(() => api('POST', `/api/teams/${t}/needs`, {child_id: +d.child, week: S.week, day: +d.day, dir: d.dir, needed: false}));
+    case 'gowk': S.week = d.week; return act(() => Promise.resolve());
+    case 'addthisweek': return saveWeeks([...S.data.team.weeks, {from: S.week, to: S.week}]);
+    case 'delrange': return saveWeeks(S.data.team.weeks.filter((_, i) => i !== +d.i));
+    case 'allweeks': if (confirmed('Lad holdet køre alle uger igen?')) saveWeeks([]); return;
     case 'delrider': return act(() => api('DELETE', `/api/teams/${t}/cars/${d.car}/riders/${d.child}`));
     case 'delchild': if (confirmed(`Fjern ${d.name} fra holdet?`)) act(() => api('DELETE', `/api/teams/${t}/children/${d.id}`)); return;
     case 'delmember': {
@@ -362,6 +439,8 @@ document.addEventListener('click', e => {
   }
 });
 
+const allocMsg = r => toast(r.placed ? `${r.placed} placeret${r.missing ? `, ${r.missing} mangler stadig plads` : ''}` :
+  (r.missing ? `Ingen kunne placeres – ${r.missing} mangler plads (ingen ledige pladser)` : 'Alle med behov har allerede plads'), !r.missing);
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.modal){ S.modal = null; render(); } });
 document.addEventListener('change', e => {
   const el = e.target;
@@ -399,6 +478,14 @@ document.addEventListener('submit', async e => {
     case 'editcar': return act(() => api('POST', `/api/teams/${t}/cars`, {week: S.week, day: +d.day, dir: d.dir, vehicle_id: d.vehicle, seats: v.seats, note: d.note}), 'Gemt');
     case 'mychildren': return act(() => api('POST', `/api/teams/${t}/mychildren`,
       {child_ids: Object.keys(v).filter(k => k[0] === 'c').map(k => +k.slice(1))}), 'Gemt');
+    case 'childneeds': return act(() => api('POST', `/api/teams/${t}/children/${d.child}/needs`, {slots: Object.keys(v)
+      .filter(k => /^n\d-(aflever|hent)$/.test(k)).map(k => ({day: +k[1], dir: k.slice(3)}))}), 'Gemt');
+    case 'addneed': return act(() => api('POST', `/api/teams/${t}/needs`, {child_id: +v.child, week: S.week, day: +d.day, dir: d.dir, needed: true}));
+    case 'addweeks': {
+      let add;
+      try { add = parseWeekInput(v.year, v.weeks); } catch(err){ return toast(err.message); }
+      return saveWeeks([...S.data.team.weeks, ...add]);
+    }
     case 'addchildren': return act(() => api('POST', `/api/teams/${t}/children`, {names: v.names}));
     case 'invite': return act(async () => { S.link = {...await api('POST', `/api/teams/${t}/invite`, v), email: v.email}; });
     case 'teamsettings': return act(() => api('POST', `/api/teams/${t}`, {name: v.name,

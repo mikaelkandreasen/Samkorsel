@@ -164,6 +164,114 @@ class CloudflareTests(unittest.TestCase):
         self.assertIn(("ip", "203.0.113.9"), server._hits)
 
 
+class NeedsTests(unittest.TestCase):
+    """Behov for kørsel, aktive uger og automatisk fordeling."""
+
+    def setUp(self):
+        server._hits.clear()
+
+    def setup_team(self, kids="Ida Nielsen, Agnes Holm, Matilde Berg, Lily Sand"):
+        admin = admin_client()
+        t = new_team(admin)
+        admin.ok("POST", f"/api/teams/{t}/children", {"names": kids})
+        ids = {c["name"]: c["id"] for c in admin.ok("GET", f"/api/teams/{t}/week/{WEEK}")["children"]}
+        return admin, t, ids
+
+    def week(self, c, t, week=WEEK):
+        return c.ok("GET", f"/api/teams/{t}/week/{week}")
+
+    def car(self, c, t, seats, day=0, direction="aflever"):
+        vid = c.ok("POST", "/api/vehicles", {"name": "Bil", "capacity": 8})["id"]
+        return c.ok("POST", f"/api/teams/{t}/cars", {"week": WEEK, "day": day, "dir": direction,
+                                                    "vehicle_id": vid, "seats": seats})["id"]
+
+    def test_new_children_default_to_needing_rides_on_team_days(self):
+        admin, t, ids = self.setup_team()
+        needs = self.week(admin, t)["needs"]
+        self.assertEqual(len(needs), 4 * 5 * 2)  # fire børn, fem hverdage, begge retninger
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Hold", "days": [1]})
+        self.assertEqual({n["day"] for n in self.week(admin, t)["needs"]}, {1})
+
+    def test_standing_needs_and_weekly_exceptions_with_permissions(self):
+        admin, t, ids = self.setup_team()
+        p, _ = new_user(admin, t)
+        q, _ = new_user(admin, t)
+        ida = ids["Ida Nielsen"]
+        slot = {"child_id": ida, "week": WEEK, "day": 0, "dir": "aflever"}
+        self.assertEqual(p.code("POST", f"/api/teams/{t}/needs", {**slot, "needed": False}), 403)  # ikke forælder
+        p.ok("POST", f"/api/teams/{t}/mychildren", {"child_ids": [ida]})
+        p.ok("POST", f"/api/teams/{t}/needs", {**slot, "needed": False})
+        has = lambda w: any(n["child_id"] == ida and n["day"] == 0 and n["dir"] == "aflever" for n in w["needs"])  # noqa: E731
+        self.assertFalse(has(self.week(q, t)))
+        self.assertTrue(has(self.week(q, t, "2026-W51")))  # kun den ene uge
+        p.ok("POST", f"/api/teams/{t}/needs", {**slot, "needed": True})
+        self.assertTrue(has(self.week(q, t)))
+        self.assertEqual(q.code("POST", f"/api/teams/{t}/children/{ida}/needs", {"slots": []}), 403)
+        p.ok("POST", f"/api/teams/{t}/children/{ida}/needs", {"slots": [{"day": 2, "dir": "hent"}]})
+        mine = [n for n in self.week(q, t)["needs"] if n["child_id"] == ida]
+        self.assertEqual(mine, [{"child_id": ida, "day": 2, "dir": "hent"}])
+        self.assertEqual(admin.code("POST", f"/api/teams/{t}/children/{ida}/needs", {"slots": [{"day": 9, "dir": "hent"}]}), 400)
+        outsider, _ = new_user(admin, new_team(admin))
+        self.assertEqual(outsider.code("POST", f"/api/teams/{t}/needs", {**slot, "needed": False}), 404)
+
+    def test_active_weeks(self):
+        admin, t, ids = self.setup_team("Ida Nielsen")
+        p, _ = new_user(admin, t)
+        self.assertTrue(self.week(p, t)["team"]["active"])  # tom liste = alle uger
+        self.assertEqual(p.code("POST", f"/api/teams/{t}", {"name": "X", "days": [0], "weeks": []}), 403)
+        self.assertEqual(admin.code("POST", f"/api/teams/{t}", {"name": "X", "days": [0],
+                                                                "weeks": [{"from": "2026-W12", "to": "2026-W10"}]}), 400)
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Hold", "days": [0, 1], "weeks": [
+            {"from": "2026-W50", "to": "2026-W51"}, {"from": "2027-W02", "to": "2027-W02"}]})
+        w = self.week(p, t, WEEK)
+        self.assertTrue(w["team"]["active"])
+        self.assertEqual(w["team"]["weeks"][0], {"from": "2026-W50", "to": "2026-W51"})
+        off = self.week(p, t, "2026-W49")
+        self.assertFalse(off["team"]["active"])
+        self.assertEqual(off["needs"], [])
+        self.assertTrue(self.week(p, t, "2027-W02")["team"]["active"])
+        vid = p.ok("POST", "/api/vehicles", {"name": "Bil", "capacity": 4})["id"]
+        self.assertEqual(p.code("POST", f"/api/teams/{t}/cars", {"week": "2026-W49", "day": 0, "dir": "hent",
+                                                                 "vehicle_id": vid, "seats": 2}), 400)
+        self.assertEqual(p.code("POST", f"/api/teams/{t}/allocate", {"week": "2026-W49"}), 400)
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Hold", "days": [0, 1], "weeks": []})  # tilbage til alle uger
+        self.assertTrue(self.week(p, t, "2026-W49")["team"]["active"])
+
+    def test_auto_allocation_prefers_own_car_respects_seats_and_keeps_existing(self):
+        admin, t, ids = self.setup_team()
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Hold", "days": [0]})
+        p, pid = new_user(admin, t)
+        q, _ = new_user(admin, t)
+        p.ok("POST", f"/api/teams/{t}/mychildren", {"child_ids": [ids["Ida Nielsen"]]})
+        car_p = self.car(p, t, seats=2)
+        car_q = self.car(q, t, seats=2)
+        q.ok("POST", f"/api/teams/{t}/cars/{car_q}/riders", {"child_id": ids["Lily Sand"]})  # allerede placeret
+        res = p.ok("POST", f"/api/teams/{t}/allocate", {"week": WEEK, "day": 0, "dir": "aflever"})
+        self.assertEqual(res, {"placed": 3, "missing": 0})
+        cars = {c["id"]: c["riders"] for c in self.week(p, t)["cars"]}
+        self.assertIn(ids["Ida Nielsen"], cars[car_p])  # eget barn i egen bil
+        self.assertIn(ids["Lily Sand"], cars[car_q])  # eksisterende placering uændret
+        self.assertEqual(sum(len(r) for r in cars.values()), 4)
+        self.assertTrue(all(len(r) <= 2 for r in cars.values()))
+        # "hent" har ingen biler: intet kan placeres, og det rapporteres som manglende
+        res2 = p.ok("POST", f"/api/teams/{t}/allocate", {"week": WEEK})
+        self.assertEqual(res2, {"placed": 0, "missing": 4})
+
+    def test_auto_allocation_reports_children_without_seats_and_keeps_siblings_together(self):
+        admin, t, ids = self.setup_team("Ida Nielsen, Agnes Nielsen, Lily Sand")
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Hold", "days": [0]})
+        p, _ = new_user(admin, t)
+        q, _ = new_user(admin, t)
+        p.ok("POST", f"/api/teams/{t}/mychildren", {"child_ids": [ids["Ida Nielsen"], ids["Agnes Nielsen"]]})
+        v1 = self.car(q, t, seats=2)
+        outsider, _ = new_user(admin, new_team(admin))
+        self.assertEqual(outsider.code("POST", f"/api/teams/{t}/allocate", {"week": WEEK}), 404)
+        res = q.ok("POST", f"/api/teams/{t}/allocate", {"week": WEEK, "day": 0, "dir": "aflever"})
+        self.assertEqual(res, {"placed": 2, "missing": 1})
+        riders = [c["riders"] for c in self.week(q, t)["cars"] if c["id"] == v1][0]
+        self.assertEqual(set(riders), {ids["Ida Nielsen"], ids["Agnes Nielsen"]})  # søskende samlet
+
+
 class InviteTests(unittest.TestCase):
     def setUp(self):
         server._hits.clear()

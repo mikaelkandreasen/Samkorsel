@@ -11,7 +11,7 @@ forældre opretter deres biler, tilbyder pladser pr. dag og sætter børn med �
 
 **Roller**
 - **Administrator** (hele systemet): opretter hold, inviterer brugere, nulstiller adgangskoder, deaktiverer/sletter brugere.
-- **Holdadministrator** (fx træner): inviterer til og styrer sit eget hold – børn, medlemmer, ugedage.
+- **Holdadministrator** (fx træner): inviterer til og styrer sit eget hold – børn, medlemmer, ugedage og aktive uger.
 - **Medlem** (forælder): opretter egne biler, tilbyder pladser og sætter børn med.
 - Man ser kun de hold, man er medlem af – også som administrator.
 
@@ -19,6 +19,17 @@ forældre opretter deres biler, tilbyder pladser pr. dag og sætter børn med �
 Hver bruger opretter sine biler (navn + antal pladser til børn ud over føreren). I ugeplanen vælger man pr. dag og retning
 ("Kan aflevere" / "Kan hente") hvilken bil og hvor mange pladser man tilbyder den dag, op til bilens maksimum.
 Appen forhindrer overfyldte biler og sørger for, at et barn kun sidder i én bil pr. dag og retning.
+
+**Behov for kørsel og automatisk fordeling**
+Børn oprettes med behov for kørsel alle holdets dage (aflevering og hentning). Forældre og holdadministratorer justerer det
+faste behov under "Børn", og enkelte uger i ugeplanen (×, "+ Behov for kørsel"). Ugeplanen viser pr. dag og retning, hvor mange
+der har behov, hvem der har plads, og hvem der mangler. Forældre og chauffører sætter børn på en bil, eller man trykker
+**Fordel automatisk** (for en dag/retning eller hele ugen). Fordelingen sætter først børn i deres egen forælders bil, samler
+søskende, respekterer antal pladser og flytter aldrig børn, der allerede er placeret.
+
+**Aktive uger**
+Et hold/en aktivitet kan sættes til bestemte uger (fx "10-12, 15") i holdets indstillinger. Uden valg kører holdet alle uger.
+I uger uden aktivitet vises en besked med genvej til forrige/næste aktive uge, og der kan ikke oprettes biler.
 
 **Navne og telefonnumre**
 Børn registreres med fornavn og efternavn, og brugere angiver deres telefonnummer. Medlemmer af et hold kan se hinandens
