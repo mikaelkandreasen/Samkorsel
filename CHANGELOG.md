@@ -5,6 +5,24 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-09
+
+### Ændret
+- "Hold" hedder nu "aktivitet" overalt i brugerfladen og i beskeder. API og database bruger stadig `teams`.
+- Børn, medlemmer og aktivitetens indstillinger ligger i en sammenklappelig sidebar til venstre (☰, valget huskes). På mobil lægges den over ugeplanen.
+- Børn og biler er samlet ét sted (stamdata, oprettes én gang). Kontosiden har kun konto, udseende og adgangskode.
+- Tydeligere ugeplan: overskrift med aktivitet og periode, tal for behov / har plads / mangler, og statusmærker med tekst og ikon (ikke kun farve).
+- Knappen "I dag" er erstattet af "Start", som går til aktivitetens første uge. Appen åbner i den aktuelle uge, hvis aktiviteten kører nu, ellers i næste periodes start.
+- **Oprettelse af en aktivitet kræver nu mindst én uge** (API: `weeks` er påkrævet). En aktivitet kan ikke længere gemmes uden uger; ældre aktiviteter uden uger kører stadig alle uger, indtil de får valgt uger.
+
+### Tilføjet
+- Mørk visning (automatisk, lys, mørk) uden blink ved indlæsning.
+- `app/static/weeks.js` med rene funktioner og `tests/frontend.test.js` (kør `node --test tests/frontend.test.js`).
+- Tests for aktiviteter og uger, isolation mellem aktiviteter, XSS/CSP og frontendens hjælpefunktioner.
+
+### Rettet
+- Dag-/ugenavigation kunne nulstilles ved opdatering (adressen blev læst igen ved hver opdatering).
+
 ## [1.3.0] - 2026-12-09
 
 ### Tilføjet

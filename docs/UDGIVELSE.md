@@ -3,6 +3,9 @@
 Gør dette **før** (eller samtidig med) at repoet gøres offentligt.
 
 ## 1. Kontrollér indholdet
+
+Kør først `python -m unittest discover -s tests` og `node --test tests/frontend.test.js`.
+
 - [ ] Ingen `.env`, databaser (`*.db`), backups eller zip-filer i repoet: `git ls-files | grep -E '\.(env|db|zip)$|^\.env'` skal være tom (undtagen `.env.example`).
 - [ ] Ingen rigtige navne, telefonnumre, e-mails eller interne adresser: `git grep -nIiE "192\.168\.|10\.0\.|@gmail|@hotmail"` skal være tom.
 - [ ] Historikken er også ren: `git log -p | grep -iE "password|secret|api[_-]?key|token"` – gennemgå fundene (testadgangskoder i `tests/` er bevidst falske).

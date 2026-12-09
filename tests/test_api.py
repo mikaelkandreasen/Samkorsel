@@ -30,6 +30,7 @@ BASE = ""
 _httpd = None
 _counter = itertools.count(1)
 WEEK = "2026-W50"
+ALL_WEEKS = [{"from": "2026-W01", "to": "2027-W53"}]
 
 
 def setUpModule():
@@ -79,7 +80,7 @@ def admin_client():
 
 
 def new_team(admin, name=None):
-    return admin.ok("POST", "/api/admin/teams", {"name": name or f"Hold {next(_counter)}"})["id"]
+    return admin.ok("POST", "/api/admin/teams", {"name": name or f"Aktivitet {next(_counter)}", "weeks": ALL_WEEKS})["id"]
 
 
 def new_user(admin, team_id, role="member", phone="12 34 56 78"):
@@ -218,7 +219,7 @@ class NeedsTests(unittest.TestCase):
     def test_active_weeks(self):
         admin, t, ids = self.setup_team("Ida Nielsen")
         p, _ = new_user(admin, t)
-        self.assertTrue(self.week(p, t)["team"]["active"])  # tom liste = alle uger
+        self.assertTrue(self.week(p, t)["team"]["active"])  # oprettet med uger der dækker ugen
         self.assertEqual(p.code("POST", f"/api/teams/{t}", {"name": "X", "days": [0], "weeks": []}), 403)
         self.assertEqual(admin.code("POST", f"/api/teams/{t}", {"name": "X", "days": [0],
                                                                 "weeks": [{"from": "2026-W12", "to": "2026-W10"}]}), 400)
@@ -235,7 +236,8 @@ class NeedsTests(unittest.TestCase):
         self.assertEqual(p.code("POST", f"/api/teams/{t}/cars", {"week": "2026-W49", "day": 0, "dir": "hent",
                                                                  "vehicle_id": vid, "seats": 2}), 400)
         self.assertEqual(p.code("POST", f"/api/teams/{t}/allocate", {"week": "2026-W49"}), 400)
-        admin.ok("POST", f"/api/teams/{t}", {"name": "Hold", "days": [0, 1], "weeks": []})  # tilbage til alle uger
+        self.assertEqual(admin.code("POST", f"/api/teams/{t}", {"name": "Hold", "days": [0, 1], "weeks": []}), 400)  # mindst én uge
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Hold", "days": [0, 1], "weeks": ALL_WEEKS})
         self.assertTrue(self.week(p, t, "2026-W49")["team"]["active"])
 
     def test_auto_allocation_prefers_own_car_respects_seats_and_keeps_existing(self):
@@ -395,6 +397,126 @@ class MigrationTests(unittest.TestCase):
         finally:
             server.DATA_DIR, server.DB_PATH = saved
             shutil.rmtree(old_dir, ignore_errors=True)
+
+
+class ActivityTests(unittest.TestCase):
+    """Aktiviteter: oprettes med uger, isolation mellem aktiviteter og udseende/sikkerhed i frontend-filerne."""
+
+    def setUp(self):
+        server._hits.clear()
+
+    def test_activity_must_be_created_with_weeks(self):
+        admin = admin_client()
+        base = {"name": "Fodboldskole"}
+        self.assertEqual(admin.code("POST", "/api/admin/teams", base), 400)  # uge mangler
+        self.assertEqual(admin.code("POST", "/api/admin/teams", {**base, "weeks": []}), 400)
+        self.assertEqual(admin.code("POST", "/api/admin/teams", {**base, "weeks": [{"from": "2026-W12", "to": "2026-W10"}]}), 400)
+        self.assertEqual(admin.code("POST", "/api/admin/teams", {**base, "weeks": [{"from": "x", "to": "y"}]}), 400)
+        self.assertEqual(admin.code("POST", "/api/admin/teams", {**base, "weeks": "2026-W10"}), 400)
+        self.assertEqual(admin.code("POST", "/api/admin/teams", {**base, "weeks": [{"from": "2026-W10", "to": "2026-W12"}], "days": []}), 400)
+        self.assertEqual(admin.code("POST", "/api/admin/teams", {"name": "", "weeks": ALL_WEEKS}), 400)
+        t = admin.ok("POST", "/api/admin/teams", {**base, "weeks": [{"from": "2026-W10", "to": "2026-W12"}, {"from": "2026-W15", "to": "2026-W15"}],
+                                                   "days": [1, 3]})["id"]
+        mine = [x for x in admin.ok("GET", "/api/me")["teams"] if x["id"] == t][0]
+        self.assertEqual(mine["days"], [1, 3])
+        self.assertEqual(mine["weeks"], [{"from": "2026-W10", "to": "2026-W12"}, {"from": "2026-W15", "to": "2026-W15"}])
+        overview = [x for x in admin.ok("GET", "/api/admin/overview")["teams"] if x["id"] == t][0]
+        self.assertEqual(len(overview["weeks"]), 2)
+        default = admin.ok("POST", "/api/admin/teams", {"name": "Standarddage", "weeks": ALL_WEEKS})["id"]
+        self.assertEqual([x for x in admin.ok("GET", "/api/me")["teams"] if x["id"] == default][0]["days"], [0, 1, 2, 3, 4])
+
+    def test_only_system_admin_creates_activities(self):
+        admin = admin_client()
+        t = new_team(admin)
+        coach, _ = new_user(admin, t, role="admin")
+        member, _ = new_user(admin, t)
+        for c in (coach, member):
+            self.assertEqual(c.code("POST", "/api/admin/teams", {"name": "Min", "weeks": ALL_WEEKS}), 403)
+        self.assertEqual(Client().code("POST", "/api/admin/teams", {"name": "Min", "weeks": ALL_WEEKS}), 401)
+
+    def test_older_activity_without_weeks_still_runs_and_must_get_weeks_when_edited(self):
+        admin = admin_client()
+        t = new_team(admin)
+        with closing(server.db()) as conn, conn:
+            conn.execute("UPDATE teams SET weeks='' WHERE id=?", (t,))  # som aktiviteter oprettet før version 1.4
+        w = admin.ok("GET", f"/api/teams/{t}/week/{WEEK}")
+        self.assertTrue(w["team"]["active"])
+        self.assertEqual(w["team"]["weeks"], [])
+        self.assertEqual(admin.code("POST", f"/api/teams/{t}", {"name": "Gammel", "days": [0], "weeks": []}), 400)
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Gammel", "days": [0]})  # uden weeks-nøgle ændres ugerne ikke
+        admin.ok("POST", f"/api/teams/{t}", {"name": "Gammel", "days": [0], "weeks": [{"from": WEEK, "to": WEEK}]})
+        self.assertFalse(self.week(admin, t, "2026-W49")["team"]["active"])
+
+    def week(self, c, t, week):
+        return c.ok("GET", f"/api/teams/{t}/week/{week}")
+
+    def test_changing_weeks_never_deletes_data(self):
+        admin = admin_client()
+        t = new_team(admin)
+        p, _ = new_user(admin, t)
+        vid = p.ok("POST", "/api/vehicles", {"name": "Bil", "capacity": 3})["id"]
+        p.ok("POST", f"/api/teams/{t}/cars", {"week": WEEK, "day": 0, "dir": "hent", "vehicle_id": vid, "seats": 2})
+        admin.ok("POST", f"/api/teams/{t}", {"name": "A", "days": [0], "weeks": [{"from": "2027-W01", "to": "2027-W02"}]})
+        self.assertFalse(self.week(p, t, WEEK)["team"]["active"])
+        admin.ok("POST", f"/api/teams/{t}", {"name": "A", "days": [0], "weeks": ALL_WEEKS})
+        self.assertEqual(len(self.week(p, t, WEEK)["cars"]), 1)
+
+    def test_every_activity_endpoint_hides_the_activity_from_non_members(self):
+        admin = admin_client()
+        t = new_team(admin)
+        admin.ok("POST", f"/api/teams/{t}/children", {"names": "Ida Nielsen"})
+        p, pid = new_user(admin, t)
+        kid = self.week(p, t, WEEK)["children"][0]["id"]
+        vid = p.ok("POST", "/api/vehicles", {"name": "Bil", "capacity": 3})["id"]
+        car = p.ok("POST", f"/api/teams/{t}/cars", {"week": WEEK, "day": 0, "dir": "hent", "vehicle_id": vid, "seats": 2})["id"]
+        outsider, _ = new_user(admin, new_team(admin))
+        slot = {"week": WEEK, "day": 0, "dir": "hent"}
+        calls = [
+            ("GET", f"/week/{WEEK}", None), ("GET", "/stats", None),
+            ("POST", "/cars", {**slot, "vehicle_id": vid, "seats": 1}), ("DELETE", f"/cars/{car}", None),
+            ("POST", f"/cars/{car}/riders", {"child_id": kid}), ("DELETE", f"/cars/{car}/riders/{kid}", None),
+            ("POST", "/needs", {**slot, "child_id": kid, "needed": False}), ("POST", f"/children/{kid}/needs", {"slots": []}),
+            ("POST", "/allocate", {"week": WEEK}), ("POST", "/times", {"times": []}),
+            ("POST", "/times/week", {**slot, "time": "10:00"}), ("POST", "/copy-week", {"from": WEEK, "to": "2026-W51"}),
+            ("POST", "/mychildren", {"child_ids": [kid]}), ("POST", "/children", {"names": "Ny Pige"}),
+            ("DELETE", f"/children/{kid}", None), ("POST", "/invite", {"email": "x@example.com"}),
+            ("POST", f"/members/{pid}", {"role": "admin"}), ("DELETE", f"/members/{pid}", None),
+            ("POST", "", {"name": "Kapret", "days": [0], "weeks": ALL_WEEKS}),
+        ]
+        for method, path, body in calls:
+            self.assertEqual(outsider.code(method, f"/api/teams/{t}{path}", body), 404, f"{method} {path}")
+        # intet er ændret
+        w = self.week(p, t, WEEK)
+        self.assertEqual((len(w["children"]), len(w["cars"]), w["team"]["name"].startswith("Kapret")), (1, 1, False))
+
+    def test_names_are_stored_verbatim_and_escaped_by_the_client(self):
+        admin = admin_client()
+        evil = "<img src=x onerror=alert(1)>"
+        t = admin.ok("POST", "/api/admin/teams", {"name": evil, "weeks": ALL_WEEKS})["id"]
+        admin.ok("POST", f"/api/teams/{t}/children", {"names": "Ida <b>Nielsen</b>"})
+        w = admin.ok("GET", f"/api/teams/{t}/week/{WEEK}")
+        self.assertEqual((w["team"]["name"], w["children"][0]["name"]), (evil, "Ida <b>Nielsen</b>"))  # data er data; esc() i frontend + CSP
+
+    def test_frontend_files_have_no_inline_script_or_style(self):
+        import re
+        with urllib.request.urlopen(BASE + "/theme.js") as resp:  # noqa: S310 – kun localhost
+            self.assertEqual(resp.status, 200)
+            self.assertIn("javascript", resp.headers["Content-Type"])
+        for name in ("index.html", "app.js", "weeks.js", "theme.js"):
+            src = (ROOT / "app" / "static" / name).read_text(encoding="utf-8")
+            if name == "index.html":
+                self.assertEqual(re.findall(r"<script(?![^>]*\bsrc=)[^>]*>", src), [], "inline script")
+                self.assertNotIn(" style=", src)
+                self.assertNotIn(" onclick=", src)
+            else:
+                self.assertNotIn(" style=", src.replace("data-style", ""), f"{name}: inline style")
+                self.assertNotRegex(src, r"\son(click|change|submit|load|error)=", f"{name}: inline handler")
+                self.assertNotIn("innerHTML +=", src)
+        req = urllib.request.Request(BASE + "/")  # noqa: S310
+        with urllib.request.urlopen(req) as resp:  # noqa: S310 – kun localhost
+            csp = resp.headers["Content-Security-Policy"]
+        self.assertIn("script-src 'self'", csp)
+        self.assertNotIn("unsafe-inline", csp)
 
 
 class InviteTests(unittest.TestCase):

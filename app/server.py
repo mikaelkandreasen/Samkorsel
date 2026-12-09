@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Samkørsel – ugeplan for samkørsel med brugere, hold og invitationer.
+"""Samkørsel – ugeplan for samkørsel med brugere, aktiviteter og invitationer.
 
 Kun Python-standardbibliotek + SQLite. Se README.md for opsætning.
 """
@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS child_needs (
     dir      TEXT NOT NULL CHECK (dir IN ('aflever','hent')),
     PRIMARY KEY (child_id, day, dir)
 );
--- Tidspunkter pr. ugedag og retning. week='' er holdets standard; en række med en uge er en undtagelse for netop den uge.
+-- Tidspunkter pr. ugedag og retning. week='' er aktivitetens standard; en række med en uge er en undtagelse for netop den uge.
 CREATE TABLE IF NOT EXISTS team_times (
     team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
     week    TEXT NOT NULL DEFAULT '',
@@ -370,7 +370,7 @@ def week_key(v, label="Uge"):
 
 
 def parse_weeks(v):
-    """Liste af {"from": "ÅÅÅÅ-Wuu", "to": ...} -> normaliseret tekst. Tom liste = holdet kører alle uger."""
+    """Liste af {"from": "ÅÅÅÅ-Wuu", "to": ...} -> normaliseret tekst. Tom liste = ingen uger valgt (ældre aktiviteter kører alle uger)."""
     if not isinstance(v, list) or len(v) > 100:
         raise ApiError(400, "Ugerne er ugyldige")
     ranges = set()
@@ -437,9 +437,10 @@ def current_user(ctx):
 
 
 def me_payload(conn, u):
-    teams = [{"id": r["id"], "name": r["name"], "role": r["role"], "days": days_list(r["days"])}
+    teams = [{"id": r["id"], "name": r["name"], "role": r["role"], "days": days_list(r["days"]),
+              "weeks": weeks_list(r["weeks"])}
              for r in conn.execute(
-                 "SELECT t.id,t.name,t.days,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
+                 "SELECT t.id,t.name,t.days,t.weeks,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
                  "WHERE m.user_id=? ORDER BY t.name COLLATE NOCASE", (u["id"],))]
     vehicles = [dict(r) for r in conn.execute(
         "SELECT id,name,capacity FROM vehicles WHERE user_id=? ORDER BY name COLLATE NOCASE", (u["id"],))]
@@ -479,7 +480,7 @@ def r_vehicle_delete(ctx, vid):
 def team_row(ctx, tid):
     t = ctx.conn.execute("SELECT * FROM teams WHERE id=?", (int(tid),)).fetchone()
     if not t:
-        raise ApiError(404, "Holdet findes ikke")
+        raise ApiError(404, "Aktiviteten findes ikke")
     return t
 
 
@@ -490,23 +491,23 @@ def role_in(ctx, tid):
 
 
 def need_member(ctx, tid):
-    """Adgang til holdets indhold. Ikke-medlemmer får 404, så eksistens ikke afsløres."""
+    """Adgang til aktivitetens indhold. Ikke-medlemmer får 404, så eksistens ikke afsløres."""
     role = role_in(ctx, tid)
     if not role:
-        raise ApiError(404, "Holdet findes ikke")
+        raise ApiError(404, "Aktiviteten findes ikke")
     return team_row(ctx, tid), role
 
 
 def need_manage(ctx, tid):
-    """Holdadministrator eller global administrator."""
+    """Aktivitetsadministrator eller global administrator."""
     role = role_in(ctx, tid)
     if role != "admin":
         if ctx.user["is_admin"]:
             team_row(ctx, tid)
         elif role:
-            raise ApiError(403, "Kun holdadministratorer kan det")
+            raise ApiError(403, "Kun aktivitetsadministratorer kan det")
         else:
-            raise ApiError(404, "Holdet findes ikke")
+            raise ApiError(404, "Aktiviteten findes ikke")
     return team_row(ctx, tid)
 
 
@@ -607,7 +608,7 @@ def issue_link(ctx, user, notify=True, team_name=None):
         link = BASE_URL
         if team_name:
             subject = f"Du er tilføjet til {team_name} i Samkørsel"
-            body = f"Hej {user['name'] or ''}\n\nDu er blevet tilføjet til holdet {team_name} i Samkørsel.\nLog ind her: {link}\n"
+            body = f"Hej {user['name'] or ''}\n\nDu er blevet tilføjet til aktiviteten {team_name} i Samkørsel.\nLog ind her: {link}\n"
         else:
             token = make_token(ctx.conn, user["id"], "reset", RESET_SECONDS)
             link = f"{BASE_URL}/#reset={token}"
@@ -617,7 +618,7 @@ def issue_link(ctx, user, notify=True, team_name=None):
         token = make_token(ctx.conn, user["id"], "invite", INVITE_SECONDS)
         link = f"{BASE_URL}/#invite={token}"
         subject = "Du er inviteret til Samkørsel"
-        extra = f" til holdet {team_name}" if team_name else ""
+        extra = f" til aktiviteten {team_name}" if team_name else ""
         body = (f"Hej {user['name'] or ''}\n\nDu er inviteret{extra} i Samkørsel. Brug linket her til at oprette din adgangskode "
                 f"(gælder i 7 dage):\n{link}\n")
     emailed, err = (send_mail(user["email"], subject, body) if notify else (False, ""))
@@ -680,10 +681,13 @@ def r_admin_invite(ctx):
 # ---------- hold: indstillinger, medlemmer, børn ----------
 def r_team_update(ctx, tid):
     need_manage(ctx, tid)
-    name = clean_name(ctx.body.get("name"), "Holdnavn", required=True)
+    name = clean_name(ctx.body.get("name"), "Aktivitetens navn", required=True)
     days = parse_days(ctx.body.get("days"))
     if "weeks" in ctx.body:
-        ctx.conn.execute("UPDATE teams SET weeks=? WHERE id=?", (parse_weeks(ctx.body["weeks"]), int(tid)))
+        weeks = parse_weeks(ctx.body["weeks"])
+        if not weeks:
+            raise ApiError(400, "Vælg mindst én uge, aktiviteten kører")
+        ctx.conn.execute("UPDATE teams SET weeks=? WHERE id=?", (weeks, int(tid)))
     ctx.conn.execute("UPDATE teams SET name=?, days=? WHERE id=?", (name, days, int(tid)))
     return {"ok": True}
 
@@ -697,7 +701,7 @@ def r_member_role(ctx, tid, uid):
     if not cur:
         raise ApiError(404, "Medlemmet findes ikke")
     if cur["role"] == "admin" and role != "admin" and last_team_admin(ctx.conn, tid):
-        raise ApiError(400, "Holdet skal have mindst én holdadministrator")
+        raise ApiError(400, "Aktiviteten skal have mindst én administrator")
     ctx.conn.execute("UPDATE memberships SET role=? WHERE team_id=? AND user_id=?", (role, int(tid), int(uid)))
     return {"ok": True}
 
@@ -716,7 +720,7 @@ def r_member_remove(ctx, tid, uid):
     if not cur:
         raise ApiError(404, "Medlemmet findes ikke")
     if cur["role"] == "admin" and last_team_admin(ctx.conn, tid):
-        raise ApiError(400, "Holdet skal have mindst én holdadministrator")
+        raise ApiError(400, "Aktiviteten skal have mindst én administrator")
     ctx.conn.execute("DELETE FROM memberships WHERE team_id=? AND user_id=?", (int(tid), uid))
     ctx.conn.execute("DELETE FROM user_children WHERE user_id=? AND child_id IN (SELECT id FROM children WHERE team_id=?)",
                      (uid, int(tid)))
@@ -807,7 +811,7 @@ def clean_time(v):
 
 
 def team_times(conn, team, week):
-    """Tidspunkter for ugen: [{day, dir, time, custom}] – standard for holdet, med ugens undtagelser ovenpå."""
+    """Tidspunkter for ugen: [{day, dir, time, custom}] – standard for aktiviteten, med ugens undtagelser ovenpå."""
     days = set(days_list(team["days"]))
     out = {}
     for r in conn.execute("SELECT week,day,dir,time FROM team_times WHERE team_id=? AND week IN ('', ?) ORDER BY week",
@@ -818,7 +822,7 @@ def team_times(conn, team, week):
 
 
 def r_team_times(ctx, tid):
-    """Holdets standardtidspunkter pr. ugedag: aflevering og hentning."""
+    """Aktivitetens standardtidspunkter pr. ugedag: aflevering og hentning."""
     need_manage(ctx, tid)
     items = ctx.body.get("times")
     if not isinstance(items, list) or len(items) > 14:
@@ -843,11 +847,11 @@ def r_week_time(ctx, tid):
     week = week_key(b.get("week"))
     day = as_int(b.get("day"), "Dag", 0, 6)
     if day not in days_list(team["days"]):
-        raise ApiError(400, "Holdet kører ikke den dag")
+        raise ApiError(400, "Aktiviteten kører ikke den dag")
     if b.get("dir") not in DIRS:
         raise ApiError(400, "Ugyldig retning")
     if not week_active(team["weeks"], week):
-        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
+        raise ApiError(400, "Aktiviteten kører ikke i den uge")
     t = clean_time(b.get("time"))
     if t:
         ctx.conn.execute("INSERT OR REPLACE INTO team_times(team_id,week,day,dir,time) VALUES (?,?,?,?,?)",
@@ -874,7 +878,7 @@ def effective_needs(conn, team, week):
 
 
 def may_edit_child(ctx, role, cid):
-    """Forældre til barnet og holdadministratorer må ændre barnets behov."""
+    """Forældre til barnet og aktivitetens administratorer må ændre barnets behov."""
     return role == "admin" or bool(ctx.conn.execute(
         "SELECT 1 FROM user_children WHERE user_id=? AND child_id=?", (ctx.user["id"], int(cid))).fetchone())
 
@@ -891,7 +895,7 @@ def r_child_needs(ctx, tid, cid):
     _, role = need_member(ctx, tid)
     child_in_team(ctx, tid, cid)
     if not may_edit_child(ctx, role, cid):
-        raise ApiError(403, "Kun barnets forældre og holdadministratorer kan ændre behovet")
+        raise ApiError(403, "Kun barnets forældre og aktivitetens administratorer kan ændre behovet")
     slots = ctx.body.get("slots")
     if not isinstance(slots, list) or len(slots) > 14:
         raise ApiError(400, "Ugyldigt valg")
@@ -914,14 +918,14 @@ def r_week_need(ctx, tid):
     cid = as_int(b.get("child_id"), "Barn", 1, 10**9)
     child_in_team(ctx, tid, cid)
     if not may_edit_child(ctx, role, cid):
-        raise ApiError(403, "Kun barnets forældre og holdadministratorer kan ændre behovet")
+        raise ApiError(403, "Kun barnets forældre og aktivitetens administratorer kan ændre behovet")
     day = as_int(b.get("day"), "Dag", 0, 6)
     if day not in days_list(team["days"]):
-        raise ApiError(400, "Holdet kører ikke den dag")
+        raise ApiError(400, "Aktiviteten kører ikke den dag")
     if b.get("dir") not in DIRS:
         raise ApiError(400, "Ugyldig retning")
     if not week_active(team["weeks"], week):
-        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
+        raise ApiError(400, "Aktiviteten kører ikke i den uge")
     needed = 1 if b.get("needed") else 0
     standing = bool(ctx.conn.execute("SELECT 1 FROM child_needs WHERE child_id=? AND day=? AND dir=?",
                                      (cid, day, b["dir"])).fetchone())
@@ -983,7 +987,7 @@ def r_allocate(ctx, tid):
     team, _ = need_member(ctx, tid)
     week = week_key(ctx.body.get("week"))
     if not week_active(team["weeks"], week):
-        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
+        raise ApiError(400, "Aktiviteten kører ikke i den uge")
     day = ctx.body.get("day")
     day = None if day in (None, "") else as_int(day, "Dag", 0, 6)
     dr = ctx.body.get("dir") or None
@@ -1012,10 +1016,10 @@ def r_upsert_car(ctx, tid):
     if not WEEK_RE.match(week):
         raise ApiError(400, "Ugyldig uge")
     if not week_active(team["weeks"], week):
-        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
+        raise ApiError(400, "Aktiviteten kører ikke i den uge")
     day = as_int(b.get("day"), "Dag", 0, 6)
     if day not in days_list(team["days"]):
-        raise ApiError(400, "Holdet kører ikke den dag")
+        raise ApiError(400, "Aktiviteten kører ikke den dag")
     if b.get("dir") not in DIRS:
         raise ApiError(400, "Ugyldig retning")
     veh = ctx.conn.execute("SELECT * FROM vehicles WHERE id=? AND user_id=?",
@@ -1046,7 +1050,7 @@ def r_copy_week(ctx, tid):
     if src == dst:
         raise ApiError(400, "Vælg to forskellige uger")
     if not week_active(team["weeks"], dst):
-        raise ApiError(400, "Holdet har ikke aktivitet i den uge")
+        raise ApiError(400, "Aktiviteten kører ikke i den uge")
     days = set(days_list(team["days"]))
     copied = 0
     for c in ctx.conn.execute("SELECT c.*, v.capacity FROM cars c JOIN vehicles v ON v.id=c.vehicle_id "
@@ -1071,7 +1075,7 @@ def r_del_car(ctx, tid, car_id):
     _, role = need_member(ctx, tid)
     car = car_in_team(ctx, tid, car_id)
     if car["user_id"] != ctx.user["id"] and role != "admin":
-        raise ApiError(403, "Kun chaufføren eller holdadministratoren kan fjerne bilen")
+        raise ApiError(403, "Kun chaufføren eller aktivitetens administrator kan fjerne bilen")
     ctx.conn.execute("DELETE FROM cars WHERE id=?", (car["id"],))
     return {"ok": True}
 
@@ -1120,9 +1124,11 @@ def r_stats(ctx, tid):
 # ---------- administration (global) ----------
 def r_admin_overview(ctx):
     conn = ctx.conn
-    teams = [dict(r) for r in conn.execute(
-        "SELECT t.id,t.name,(SELECT COUNT(*) FROM memberships WHERE team_id=t.id) AS members,"
-        "(SELECT COUNT(*) FROM children WHERE team_id=t.id) AS children FROM teams t ORDER BY t.name COLLATE NOCASE")]
+    teams = []
+    for r in conn.execute(
+            "SELECT t.id,t.name,t.weeks,(SELECT COUNT(*) FROM memberships WHERE team_id=t.id) AS members,"
+            "(SELECT COUNT(*) FROM children WHERE team_id=t.id) AS children FROM teams t ORDER BY t.name COLLATE NOCASE"):
+        teams.append({**dict(r), "weeks": weeks_list(r["weeks"])})
     users = []
     for u in conn.execute("SELECT * FROM users ORDER BY name COLLATE NOCASE, email"):
         users.append({"id": u["id"], "email": u["email"], "name": u["name"], "phone": u["phone"], "is_admin": bool(u["is_admin"]),
@@ -1134,8 +1140,12 @@ def r_admin_overview(ctx):
 
 
 def r_admin_new_team(ctx):
-    name = clean_name(ctx.body.get("name"), "Holdnavn", required=True)
-    cur = ctx.conn.execute("INSERT INTO teams(name) VALUES (?)", (name,))
+    name = clean_name(ctx.body.get("name"), "Aktivitetens navn", required=True)
+    days = parse_days(ctx.body["days"]) if "days" in ctx.body else DEFAULT_DAYS
+    weeks = parse_weeks(ctx.body.get("weeks"))
+    if not weeks:
+        raise ApiError(400, "Vælg mindst én uge, aktiviteten kører")
+    cur = ctx.conn.execute("INSERT INTO teams(name,days,weeks) VALUES (?,?,?)", (name, days, weeks))
     ctx.conn.execute("INSERT INTO memberships(team_id,user_id,role) VALUES (?,?,'admin')", (cur.lastrowid, ctx.user["id"]))
     return {"id": cur.lastrowid}
 
@@ -1229,6 +1239,8 @@ ROUTES = [
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
+    "/weeks.js": ("weeks.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }

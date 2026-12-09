@@ -25,7 +25,7 @@ Dokumenteret. Sletter chaufføren sin bil, bliver børnene "mangler plads" igen 
 automatisk. Der sendes ingen automatisk besked, se punkt 14.
 
 **4. Har holdet forskellige tider på forskellige dage?**
-Gjort (1.3.0). Holdets indstillinger har en tabel med afleveringstid og hentetid pr. ugedag. En administrator kan ændre tiden
+Gjort (1.3.0). Aktivitetens indstillinger har en tabel med afleveringstid og hentetid pr. ugedag. En administrator kan ændre tiden
 for en enkelt uge ("Ændr tid (kun denne uge)", markeret med *) og nulstille den igen. Tiderne står ved hver dag og retning,
 i "Mit overblik" og i den kopierede tekst.
 
@@ -110,3 +110,28 @@ Der er ikke en selvbetjent "slet min konto" endnu.
 **11. Tilgængelighed og mobil**
 Brugerfladen er responsiv og bruger almindelige knapper, formularer og tastaturnavigation (Escape lukker popup). Den er ikke
 gennemgået med skærmlæser.
+
+## C. Funktionalitet, brugervenlighed og sikkerhed (1.4.0)
+
+**Hvad sker der med aktiviteter uden uger (fra før 1.4.0)?** De kører fortsat alle uger, så ingen data forsvinder. Første gang en administrator gemmer
+dem, skal der vælges uger. Test: `ActivityTests` (ældre aktivitet uden uger).
+
+**Mister vi data, hvis ugerne ændres?** Nej. Biler og behov for uger uden for perioden bliver liggende og vises igen, hvis ugen tilføjes igen. Test: `ActivityTests` (ændring af uger sletter ikke data).
+
+**Hvilken uge åbner man i?** Den aktuelle uge, hvis aktiviteten kører nu; ellers den næste periodes start; ellers sidste uge. I weekenden vises næste uge. "Start" går til første uge. Test: `tests/frontend.test.js` (smartWeek, defaultWeek).
+
+**Hvem må oprette en aktivitet, og hvad hvis ugerne er ugyldige?** Kun systemadministratorer. Serveren afviser tomme eller ugyldige uger, dage og navne med 400, uanset hvad skærmbilledet tillader. Test: `ActivityTests`, `parseWeekInput`.
+
+**Kan man blive i tvivl om, hvad der er hvad?** Status vises med tekst og ikon ("⚠ 2 mangler", "✓ Alle har plads"), ikke kun med farve. Aflevering og hentning har hver sin sektion og kantstreg. Knapper har tekst eller `aria-label`, og tastaturfokus er synlig.
+
+**Sidebar på små skærme?** Sidebaren er skjult som udgangspunkt under 900 px og lægges ellers over ugeplanen. Valget huskes i browseren. Test: browsertest (ingen vandret scroll ved 390 px).
+
+**Mørk visning uden blink?** `theme.js` indlæses før stilarket og sætter temaet med det samme. Blokeret lager (privat tilstand) giver automatisk visning. Test: `theme.js` i `tests/frontend.test.js`.
+
+**Isolation mellem aktiviteter?** Ikke-medlemmer får 404 på alle aktivitetens endpoints, også som systemadministrator. Test: gennemgang af ca. 19 endpoints i `ActivityTests`.
+
+**XSS via navne?** Navne gemmes uændret og escapes ved visning (`esc`), og CSP forbyder inline-script. Test: `ActivityTests` (CSP, ingen inline-script, ingen `innerHTML +=`), `esc` i frontend-testen og browsertest med et navn som `<img onerror>`.
+
+**Misbrug og belastning?** Login og kodeord har rate limit (se SECURITY.md). Skrivende kald tager skrivelåsen, så biler ikke kan overfyldes.
+
+**Stadig åbent:** ingen browsertest i CI (kun manuelt), ingen kalender-eksport eller påmindelser, ingen selvbetjent sletning af egen konto.

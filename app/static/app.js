@@ -1,42 +1,21 @@
 'use strict';
+const {esc, isoWeekKey, weekMonday, shiftWeek, dayDate, fmtDay, wkNum, wkYear, fmtRange, parseWeekInput,
+  weekActive, startWeek, smartWeek, prevRange, nextRange, nextTheme} = SK;
 const DAYS = ['Mandag','Tirsdag','Onsdag','Torsdag','Fredag','Lørdag','Søndag'];
-const DIRS = [['aflever','Kan aflevere'],['hent','Kan hente']];
-const MONTHS = ['jan','feb','mar','apr','maj','jun','jul','aug','sep','okt','nov','dec'];
+const DIRS = [['aflever','Aflevering'],['hent','Hentning']];
+const THEME_LABEL = {system: 'Automatisk', light: 'Lys', dark: 'Mørk'};
+const THEME_ICON = {system: '🖥️', light: '☀️', dark: '🌙'};
 const $ = s => document.querySelector(s);
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-
-// ---------- uge-matematik (ISO 8601) ----------
-function isoWeekKey(d){
-  const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
-  const day = t.getUTCDay() || 7;
-  t.setUTCDate(t.getUTCDate() + 4 - day);
-  const y = t.getUTCFullYear();
-  const w = Math.ceil(((t - Date.UTC(y,0,1)) / 864e5 + 1) / 7);
-  return y + '-W' + String(w).padStart(2,'0');
-}
-function weekMonday(key){
-  const [y,w] = key.split('-W').map(Number);
-  const jan4 = new Date(Date.UTC(y,0,4));
-  const day = jan4.getUTCDay() || 7;
-  const mon = new Date(jan4);
-  mon.setUTCDate(jan4.getUTCDate() - day + 1 + (w-1)*7);
-  return mon;
-}
-function shiftWeek(key, n){
-  const m = weekMonday(key);
-  m.setUTCDate(m.getUTCDate() + 7*n);
-  return isoWeekKey(new Date(m.getUTCFullYear(), m.getUTCMonth(), m.getUTCDate()));
-}
-function defaultWeek(){
-  const now = new Date();
-  return (now.getDay() === 0 || now.getDay() === 6) ? shiftWeek(isoWeekKey(now), 1) : isoWeekKey(now);
-}
-function dayDate(key, i){ const d = weekMonday(key); d.setUTCDate(d.getUTCDate() + i); return d; }
-const fmtDay = d => d.getUTCDate() + '. ' + MONTHS[d.getUTCMonth()];
+const store = {
+  get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
+  set(k, v){ try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch(e){} },
+};
 
 // ---------- tilstand ----------
-const S = {version:'', modal:null, view:'login', me:null, teams:[], vehicles:[], teamId:null, week:defaultWeek(),
-           data:null, stats:null, admin:null, accept:null, msg:'', link:null, forgot:false};
+const S = {version:'', modal:null, view:'login', me:null, teams:[], vehicles:[], teamId:null, week:SK.defaultWeek(),
+           data:null, stats:null, admin:null, accept:null, msg:'', link:null, forgot:false, hashRead:false,
+           theme: ['light','dark'].includes(store.get('sk_theme')) ? store.get('sk_theme') : 'system',
+           sidebar: store.get('sk_sidebar') ? store.get('sk_sidebar') === '1' : window.innerWidth >= 900};
 const openKeys = new Set();
 const params = () => new URLSearchParams(location.hash.slice(1));
 function setHash(){
@@ -44,6 +23,11 @@ function setHash(){
   if (S.view === 'team' && S.teamId) h = `#team=${S.teamId}&week=${S.week}`;
   else if (S.view === 'account' || S.view === 'admin') h = '#view=' + S.view;
   history.replaceState(null, '', location.pathname + h);
+}
+function setTheme(mode){
+  S.theme = mode;
+  if (mode === 'system'){ delete document.documentElement.dataset.theme; store.set('sk_theme', null); }
+  else { document.documentElement.dataset.theme = mode; store.set('sk_theme', mode); }
 }
 
 async function api(method, url, body){
@@ -65,17 +49,22 @@ async function act(fn, okMsg){
   render();
 }
 
+const team = () => S.teams.find(t => t.id === S.teamId);
+const teamWeeks = () => (team() || {}).weeks || [];
 function applyMe(m){
   S.me = m.user; S.teams = m.teams; S.vehicles = m.vehicles;
   // Adressen (#team=..&week=..) læses kun ved opstart; bagefter styrer brugerens valg i siden
-  let want = S.teamId;
-  if (!S.hashRead){
+  let want = S.teamId, hashWeek = null;
+  const first = !S.hashRead;
+  if (first){
     S.hashRead = true;
     const p = params();
-    want = +p.get('team') || +localStorage.getItem('sk_team') || S.teamId;
-    if (/^\d{4}-W\d{2}$/.test(p.get('week') || '')) S.week = p.get('week');
+    want = +p.get('team') || +store.get('sk_team') || S.teamId;
+    if (/^\d{4}-W\d{2}$/.test(p.get('week') || '')) hashWeek = p.get('week');
   }
   S.teamId = S.teams.some(t => t.id === want) ? want : (S.teams[0] && S.teams[0].id) || null;
+  if (hashWeek) S.week = hashWeek;
+  else if (first && S.teamId) S.week = smartWeek(teamWeeks());
 }
 async function loadMe(){ applyMe(await api('GET', '/api/me')); }
 async function loadTeam(){
@@ -83,7 +72,7 @@ async function loadTeam(){
   if (!S.teamId) return;
   try {
     [S.data, S.stats] = await Promise.all([api('GET', `/api/teams/${S.teamId}/week/${S.week}`), api('GET', `/api/teams/${S.teamId}/stats`)]);
-    try { localStorage.setItem('sk_team', S.teamId); } catch(e){}
+    store.set('sk_team', String(S.teamId));
   } catch(e){ toast(e.message); }
 }
 async function loadAdmin(){ S.admin = await api('GET', '/api/admin/overview'); }
@@ -98,40 +87,21 @@ const fmtPhone = p => { const m = String(p || '').match(/^(\+45)?(\d{8})$/); ret
 const telHref = p => 'tel:' + (/^\d{8}$/.test(p) ? '+45' + p : p);
 const phoneLink = p => p ? `<a href="${esc(telHref(p))}">📞 ${esc(fmtPhone(p))}</a>` : '<span class="muted">intet nummer</span>';
 const childBtn = (c, cls) => `<button type="button" class="${cls}" data-act="child" data-id="${c.id}" title="Se forældrenes telefonnumre">${esc(c.name)}</button>`;
-const team = () => S.teams.find(t => t.id === S.teamId);
 const isTeamAdmin = () => (team() || {}).role === 'admin';
 const linkBox = l => l ? `<div class="linkbox"><div>${l.emailed ? `✅ Mail sendt til ${esc(l.email)}.` :
   `${esc(l.email)}: ${l.mail_error ? esc(l.mail_error) + '. ' : ''}Send linket selv:`}</div>
   <div>${esc(l.link)}</div><div><button type="button" data-act="copy" data-text="${esc(l.link)}">Kopiér link</button>
   <button type="button" data-act="dismisslink" class="link">Skjul</button></div></div>` : '';
-const sortMine = list => [...list].sort((a, b) => isMine(b) - isMine(a));
 const isMine = c => c.parents.includes(S.me.id) ? 1 : 0;
+const sortMine = list => [...list].sort((a, b) => isMine(b) - isMine(a));
 const childOpts = (list, needIds) => [...list].sort((a, b) => ((needIds ? needIds.has(b.id) - needIds.has(a.id) : 0) || isMine(b) - isMine(a)))
   .map(c => `<option value="${c.id}">${esc(c.name)}${needIds && needIds.has(c.id) ? ' (behov)' : ''}${isMine(c) ? ' (mit barn)' : ''}</option>`).join('');
 const canEditChild = c => isTeamAdmin() || isMine(c);
 const timeOf = (day, dir) => ((S.data.times || []).find(x => x.day === day && x.dir === dir) || {});
 const dirName = dir => dir === 'aflever' ? 'aflevering' : 'hentning';
 const timeTxt = (day, dir) => { const t = timeOf(day, dir).time; return t ? ` kl. ${t}` : ''; };
-const wkNum = k => parseInt(k.slice(6), 10), wkYear = k => k.slice(0, 4);
-function fmtRange(r){
-  if (r.from === r.to) return `Uge ${wkNum(r.from)} ${wkYear(r.from)}`;
-  return wkYear(r.from) === wkYear(r.to) ? `Uge ${wkNum(r.from)}–${wkNum(r.to)} ${wkYear(r.from)}`
-    : `Uge ${wkNum(r.from)} ${wkYear(r.from)} – uge ${wkNum(r.to)} ${wkYear(r.to)}`;
-}
-function parseWeekInput(year, text){
-  const y = parseInt(year, 10);
-  if (!(y >= 2000 && y <= 2100)) throw new Error('Skriv et gyldigt år');
-  const out = [];
-  for (const part of String(text).split(/[,;\s]+/).filter(Boolean)){
-    const m = part.match(/^(\d{1,2})(?:[-–](\d{1,2}))?$/);
-    const a = m && +m[1], b = m && (m[2] ? +m[2] : +m[1]);
-    if (!m || a < 1 || b > 53 || a > b) throw new Error(`Ugyldig uge: ${part}`);
-    out.push({from: `${y}-W${String(a).padStart(2, '0')}`, to: `${y}-W${String(b).padStart(2, '0')}`});
-  }
-  if (!out.length) throw new Error('Skriv mindst én uge, fx 10-12, 15');
-  return out;
-}
 const saveWeeks = list => act(() => api('POST', `/api/teams/${S.teamId}`, {name: S.data.team.name, days: S.data.team.days, weeks: list}), 'Gemt');
+const periodText = weeks => weeks.length ? weeks.map(fmtRange).join(' · ') : 'Ingen uger valgt';
 
 // ---------- login / invitation ----------
 function loginHTML(){
@@ -146,7 +116,7 @@ function loginHTML(){
     <label>Adgangskode<input name="password" type="password" autocomplete="current-password" required></label>
     <button class="primary">Log ind</button>
     <button type="button" class="link" data-act="forgot">Glemt adgangskode?</button>
-    <p>Adgang kræver en invitation fra holdets administrator.</p></form></div>`;
+    <p>Adgang kræver en invitation fra aktivitetens administrator.</p></form></div>`;
 }
 function acceptHTML(){
   const {info} = S.accept, invite = info.purpose === 'invite';
@@ -156,14 +126,14 @@ function acceptHTML(){
     <p>${esc(info.email)}</p>
     ${invite ? `<label>Dit navn (vises for de andre forældre)<input name="name" value="${esc(info.name)}" maxlength="60" required></label>` : ''}
     ${invite ? `<label>Telefonnummer<input name="phone" type="tel" autocomplete="tel" placeholder="12 34 56 78" required></label>
-    <p>Dit navn og telefonnummer vises for de andre medlemmer af dine hold, så I kan kontakte hinanden om kørsel.</p>` : ''}
+    <p>Dit navn og telefonnummer vises for de andre medlemmer af dine aktiviteter, så I kan kontakte hinanden om kørsel.</p>` : ''}
     <label>Adgangskode (mindst 8 tegn)<input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
     <label>Gentag adgangskode<input name="password2" type="password" minlength="8" autocomplete="new-password" required></label>
     <button class="primary">${invite ? 'Opret og log ind' : 'Gem og log ind'}</button></form></div>`;
 }
 
 // ---------- ugeplan ----------
-function slotHTML(day, dir, label){
+function slotHTML(day, dir){
   const D = S.data, key = `s${day}-${dir}`;
   const cars = D.cars.filter(c => c.day === day && c.dir === dir);
   const riding = new Set(cars.flatMap(c => c.riders));
@@ -176,18 +146,20 @@ function slotHTML(day, dir, label){
   const usedVeh = new Set(cars.map(c => c.vehicle_id));
   const myFree = S.vehicles.filter(v => !usedVeh.has(v.id));
   const tm = timeOf(day, dir);
-  let h = `<section class="slot"><h4>${label}${tm.time ? ` <span class="time" title="${tm.custom ? 'Tid kun for denne uge' : 'Holdets standardtid'}">kl. ${esc(tm.time)}${tm.custom ? ' *' : ''}</span>` : ''}</h4>`;
-  if (needing.length){
-    h += `<div class="need"><div class="needhead"><span><strong>${needing.length}</strong> har behov · ${needing.length - unplaced.length} har plads${unplaced.length ? ` · <span class="warntxt">${unplaced.length} mangler</span>` : ' ✓'}</span>
-      ${unplaced.length && freeSeats ? `<button type="button" class="small" data-act="alloc" data-day="${day}" data-dir="${dir}">Fordel automatisk</button>` : ''}</div>`;
-    if (unplaced.length) h += `<div class="chips">` + sortMine(unplaced).map(c => `<span class="chip warn">${childBtn(c, 'chipname')}${canEditChild(c) ? `<button type="button" class="x" title="Behøver ikke kørsel i denne uge" data-act="noneed" data-child="${c.id}" data-day="${day}" data-dir="${dir}">×</button>` : ''}</span>`).join('') + `</div>`;
-    h += `</div>`;
-  } else h += `<p class="muted">Ingen børn har behov for kørsel</p>`;
+  const [state, stateTxt] = !needing.length ? ['none', 'Ingen behov'] : unplaced.length ? ['warn', `⚠ ${unplaced.length} mangler`] : ['ok', '✓ Alle har plads'];
+  let h = `<section class="slot ${dir}"><div class="slothead"><h4>${dir === 'aflever' ? '➡️ Aflevering' : '⬅️ Hentning'}${tm.time ? `<span class="time" title="${tm.custom ? 'Tid kun for denne uge' : 'Standardtid for aktiviteten'}">kl. ${esc(tm.time)}${tm.custom ? ' *' : ''}</span>` : ''}</h4>
+    <span class="pill ${state}">${stateTxt}</span></div>`;
+  if (needing.length) h += `<div class="muted">${needing.length} har behov · ${needing.length - unplaced.length} har plads</div>`;
+  if (unplaced.length){
+    h += `<div class="need"><div class="needhead"><span>Mangler plads</span>
+      ${freeSeats ? `<button type="button" class="small" data-act="alloc" data-day="${day}" data-dir="${dir}">Fordel automatisk</button>` : ''}</div><div class="chips">` +
+      sortMine(unplaced).map(c => `<span class="chip warn">${childBtn(c, 'chipname')}${canEditChild(c) ? `<button type="button" class="x" title="Behøver ikke kørsel i denne uge" data-act="noneed" data-child="${c.id}" data-day="${day}" data-dir="${dir}">×</button>` : ''}</span>`).join('') + `</div></div>`;
+  }
   if (!cars.length) h += `<p class="muted">Ingen biler endnu</p>`;
   for (const c of cars){
     const left = c.seats - c.riders.length, mine = c.user_id === S.me.id;
     const kids = D.children.filter(k => k.parents.includes(c.user_id)).map(k => k.name);
-    h += `<div class="car"><div class="car-head"><strong class="${mine ? 'mine' : ''}">${esc(c.driver)} kører</strong>
+    h += `<div class="car"><div class="car-head"><strong class="${mine ? 'mine' : ''}">🚗 ${esc(c.driver)}</strong>
       <span class="badge ${left === 0 ? 'full' : ''}">${left === 0 ? 'Fuld' : left + ' ledig' + (left > 1 ? 'e' : '')} · ${c.riders.length}/${c.seats}</span>
       ${mine || isTeamAdmin() ? `<button type="button" class="x" title="Fjern bil" data-act="delcar" data-id="${c.id}">✕</button>` : ''}</div>
       <div class="note">${phoneLink(c.phone)}</div>
@@ -195,23 +167,24 @@ function slotHTML(day, dir, label){
     if (c.riders.length) h += `<div class="chips">` + c.riders.map(r =>
       `<span class="chip${byId[r] && isMine(byId[r]) ? ' mine' : ''}">${byId[r] ? childBtn(byId[r], 'chipname') : '?'}<button type="button" class="x" title="Fjern fra bilen" data-act="delrider" data-car="${c.id}" data-child="${r}">×</button></span>`).join('') + `</div>`;
     if (left > 0 && notRiding.length)
-      h += `<form class="inline" data-form="addrider" data-car="${c.id}"><select name="child">${childOpts(notRiding, needIds)}</select><button class="primary">Kør med</button></form>`;
+      h += `<form class="inline" data-form="addrider" data-car="${c.id}"><select name="child" aria-label="Barn">${childOpts(notRiding, needIds)}</select><button class="primary">Kør med</button></form>`;
     if (mine){
       const k = key + '-e' + c.id;
       h += `<details class="add" data-key="${k}"${openKeys.has(k) ? ' open' : ''}><summary>Ændr pladser</summary>
         <form class="inline" data-form="editcar" data-vehicle="${c.vehicle_id}" data-day="${day}" data-dir="${dir}" data-note="${esc(c.note)}">
-        <input name="seats" type="number" min="${Math.max(1, c.riders.length)}" max="${c.capacity}" value="${c.seats}"><button>Gem</button></form></details>`;
+        <input name="seats" type="number" aria-label="Pladser" min="${Math.max(1, c.riders.length)}" max="${c.capacity}" value="${c.seats}"><button>Gem</button></form></details>`;
     }
     h += `</div>`;
   }
+  h += `<div class="slotactions">`;
   const addable = D.children.filter(c => !needIds.has(c.id) && canEditChild(c));
   if (addable.length){
     const nk = key + '-n';
     h += `<details class="add" data-key="${nk}"${openKeys.has(nk) ? ' open' : ''}><summary>+ Behov for kørsel</summary>
-      <form class="inline" data-form="addneed" data-day="${day}" data-dir="${dir}"><select name="child">${childOpts(addable)}</select><button class="primary">Tilføj</button></form></details>`;
+      <form class="inline" data-form="addneed" data-day="${day}" data-dir="${dir}"><select name="child" aria-label="Barn">${childOpts(addable)}</select><button class="primary">Tilføj</button></form></details>`;
   }
   h += `<details class="add" data-key="${key}"${openKeys.has(key) ? ' open' : ''}><summary>+ Jeg kan køre</summary>`;
-  if (!S.vehicles.length) h += `<p class="muted">Du har ingen biler endnu.</p><button type="button" data-act="goacct">Opret din bil</button>`;
+  if (!S.vehicles.length) h += `<p class="muted">Du har ingen biler endnu.</p><button type="button" data-act="gocars">Opret din bil</button>`;
   else if (!myFree.length) h += `<p class="muted">Alle dine biler er allerede med.</p>`;
   else h += `<form class="form" data-form="addcar" data-day="${day}" data-dir="${dir}">
       <label>Bil<select name="vehicle">${myFree.map(v => `<option value="${v.id}" data-cap="${v.capacity}">${esc(v.name)} (${v.capacity} pladser)</option>`).join('')}</select></label>
@@ -223,72 +196,10 @@ function slotHTML(day, dir, label){
   if (isTeamAdmin()){
     const tk = key + '-t';
     h += `<details class="add" data-key="${tk}"${openKeys.has(tk) ? ' open' : ''}><summary>Ændr tid (kun denne uge)</summary>
-      <form class="inline" data-form="weektime" data-day="${day}" data-dir="${dir}"><input type="time" name="time" value="${esc(tm.time || '')}" required>
+      <form class="inline" data-form="weektime" data-day="${day}" data-dir="${dir}"><input type="time" name="time" aria-label="Tidspunkt" value="${esc(tm.time || '')}" required>
       <button class="primary">Gem</button>${tm.custom ? `<button type="button" data-act="resettime" data-day="${day}" data-dir="${dir}">Nulstil</button>` : ''}</form></details>`;
   }
-  return h + `</section>`;
-}
-
-function needsForm(c, D){
-  const st = new Set((D.standing[c.id] || []).map(x => `${x.day}-${x.dir}`)), k = 'n-' + c.id;
-  return `<details class="add" data-key="${k}"${openKeys.has(k) ? ' open' : ''}><summary>${esc(c.name)} – fast behov</summary>
-    <form class="form" data-form="childneeds" data-child="${c.id}"><table><tr><th></th><th>Afleveres</th><th>Hentes</th></tr>` +
-    D.team.days.map(i => `<tr><td>${DAYS[i]}</td>` + ['aflever', 'hent'].map(dir =>
-      `<td><input type="checkbox" name="n${i}-${dir}" ${st.has(i + '-' + dir) ? 'checked' : ''}></td>`).join('') + `</tr>`).join('') +
-    `</table><button class="primary">Gem</button></form></details>`;
-}
-function childrenPanel(D){
-  const mine = D.children.filter(c => isMine(c));
-  let h = `<details class="panel" data-key="p-children"${openKeys.has('p-children') ? ' open' : ''}><summary>Børn</summary>`;
-  if (!D.children.length) h += `<p class="muted">Der er ikke tilføjet nogen børn endnu.</p>`;
-  else h += `<form class="form" data-form="mychildren"><div class="hint">Vælg dine egne børn, så de bliver markeret i ugeplanen.</div>` +
-    D.children.map(c => `<label class="check"><input type="checkbox" name="c${c.id}" ${isMine(c) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') +
-    `<button class="primary">Gem mine børn</button></form>`;
-  const editable = D.children.filter(canEditChild);
-  if (editable.length) h += `<hr><div class="hint">Behov for kørsel: vælg de dage og retninger, barnet normalt skal have kørsel. Nye børn starter med alle dage. Enkelte uger ændres i ugeplanen.</div>` +
-    editable.map(c => needsForm(c, D)).join('');
-  if (isTeamAdmin()) h += `<hr><form class="row" data-form="addchildren"><label>Tilføj børn – fornavn og efternavn (flere adskilles med komma)<input name="names" placeholder="Ida Nielsen, Agnes Holm" required></label><button class="primary">Tilføj</button></form>
-    <div class="chips">` + D.children.map(c => `<span class="chip">${childBtn(c, 'chipname')}<button type="button" class="x" title="Fjern barn" data-act="delchild" data-id="${c.id}" data-name="${esc(c.name)}">×</button></span>`).join('') + `</div>`;
-  return h + `</details>`;
-}
-function membersPanel(D){
-  const ta = isTeamAdmin();
-  let h = `<details class="panel" data-key="p-members"${openKeys.has('p-members') ? ' open' : ''}><summary>Medlemmer (${D.members.length})</summary>
-    <table><tr><th>Navn</th><th>Rolle</th><th></th></tr>` + D.members.map(m => `<tr><td>${esc(m.name)}${m.invited ? ' <span class="tag warn">inviteret</span>' : ''}
-      <div class="hint">${m.phone ? phoneLink(m.phone) : ''}${m.email ? (m.phone ? ' · ' : '') + esc(m.email) : ''}</div></td>
-      <td>${ta ? `<select data-act-change="role" data-uid="${m.id}"><option value="member"${m.role === 'member' ? ' selected' : ''}>Medlem</option><option value="admin"${m.role === 'admin' ? ' selected' : ''}>Holdadmin</option></select>` : (m.role === 'admin' ? 'Holdadmin' : 'Medlem')}</td>
-      <td class="r">${ta || m.id === S.me.id ? `<button type="button" class="x" title="${m.id === S.me.id ? 'Forlad holdet' : 'Fjern fra holdet'}" data-act="delmember" data-uid="${m.id}" data-self="${m.id === S.me.id ? 1 : 0}">✕</button>` : ''}</td></tr>`).join('') + `</table>`;
-  if (ta) h += `<form class="form" data-form="invite"><div class="hint">Invitér en forælder – de får et link på mail til at oprette en adgangskode.</div>
-    <div class="row"><label>E-mail<input name="email" type="email" required></label><label>Navn (valgfrit)<input name="name" maxlength="60"></label></div>
-    <div class="row"><label>Rolle<select name="role"><option value="member">Medlem</option><option value="admin">Holdadmin</option></select></label><button class="primary">Send invitation</button></div></form>${linkBox(S.link)}`;
-  return h + `</details>`;
-}
-function statsPanel(){
-  const st = S.stats;
-  return `<details class="panel" data-key="p-stats"${openKeys.has('p-stats') ? ' open' : ''}><summary>Kørselsoversigt (alle uger)</summary>
-    <table><tr><th>Chauffør</th><th class="r">Ture</th><th class="r">Børn kørt</th></tr>` +
-    st.drivers.map(d => `<tr><td>${esc(d.name)}</td><td class="r">${d.driven}</td><td class="r">${d.carried}</td></tr>`).join('') + `</table>
-    <table><tr><th>Barn</th><th class="r">Gange med i bil</th></tr>` +
-    st.children.map(c => `<tr><td>${esc(c.name)}</td><td class="r">${c.rode}</td></tr>`).join('') + `</table></details>`;
-}
-function settingsPanel(D){
-  return `<details class="panel" data-key="p-set"${openKeys.has('p-set') ? ' open' : ''}><summary>Holdets indstillinger</summary>
-    <form class="form" data-form="teamsettings"><label>Holdnavn<input name="name" value="${esc(D.team.name)}" maxlength="60" required></label>
-    <div class="hint">Ugedage med samkørsel</div><div class="chips">` +
-    DAYS.map((d, i) => `<label class="check"><input type="checkbox" name="d${i}" ${D.team.days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('') +
-    `</div><button class="primary">Gem</button></form>
-    <hr><div class="hint">Tidspunkter for aflevering og hentning (standard for alle uger). Enkelte uger ændres i ugeplanen.</div>
-    <form class="form" data-form="teamtimes"><table><tr><th></th><th>Afleveringstid</th><th>Hentetid</th></tr>` +
-    D.team.days.map(i => `<tr><td>${DAYS[i]}</td>` + ['aflever', 'hent'].map(dir => {
-      const x = (D.time_defaults || []).find(t => t.day === i && t.dir === dir);
-      return `<td><input type="time" name="t${i}-${dir}" value="${x ? esc(x.time) : ''}"></td>`; }).join('') + `</tr>`).join('') +
-    `</table><button class="primary">Gem tider</button></form>
-    <hr><div class="hint">Aktive uger: hvilke uger holdet/aktiviteten kører. Uden valg kører holdet alle uger.</div>` +
-    (D.team.weeks.length ? `<div class="chips">` + D.team.weeks.map((r, i) =>
-      `<span class="chip">${esc(fmtRange(r))}<button type="button" class="x" title="Fjern" data-act="delrange" data-i="${i}">×</button></span>`).join('') + `</div>
-      <button type="button" data-act="allweeks">Kør alle uger igen</button>` : `<p class="muted">Holdet kører alle uger.</p>`) +
-    `<form class="row" data-form="addweeks"><label>År<input name="year" type="number" min="2000" max="2100" value="${wkYear(S.week)}" required></label>
-      <label>Uger (fx 10-12, 15)<input name="weeks" placeholder="10-12, 15" required></label><button class="primary">Tilføj uger</button></form></details>`;
+  return h + `</div></section>`;
 }
 
 function myOverview(D){
@@ -306,11 +217,12 @@ function myOverview(D){
     if (!mine.length) return '';
     return `<li><strong>${childBtn(k, 'chipname')}</strong><ul class="mylist">` + mine.map(n => {
       const car = D.cars.find(c => c.day === n.day && c.dir === n.dir && c.riders.includes(k.id));
-      return `<li>${DAYS[n.day]} ${dirName(n.dir)}${esc(timeTxt(n.day, n.dir))}: ` + (car ? `${esc(car.driver)} · ${phoneLink(car.phone)}` : '<span class="warntxt">mangler plads</span>') + `</li>`;
+      return `<li>${DAYS[n.day]} ${dirName(n.dir)}${esc(timeTxt(n.day, n.dir))}: ` + (car ? `${esc(car.driver)} · ${phoneLink(car.phone)}` : '<span class="warntxt">⚠ mangler plads</span>') + `</li>`;
     }).join('') + `</ul></li>`;
   }).join('');
   if (rows) h += `<h3>Mine børn</h3><ul class="mylist">${rows}</ul>`;
-  return h ? `<details class="panel myview" data-key="p-my"${openKeys.has('p-my') ? ' open' : ''}><summary>Mit overblik · ${drive.length} ${drive.length === 1 ? 'kørsel' : 'kørsler'}${missingMine ? ` · <span class="warntxt">${missingMine} mangler plads</span>` : ''}</summary>${h}</details>` : '';
+  if (!h) return `<div class="callout">Du har ingen børn markeret og ingen kørsler i denne uge. Vælg dine børn og opret dine biler under <button type="button" class="link" data-act="gocars">Børn og biler</button>.</div>`;
+  return `<details class="panel myview" data-key="p-my"${openKeys.has('p-my') ? ' open' : ''}><summary>🙋 Mit overblik · ${drive.length} ${drive.length === 1 ? 'kørsel' : 'kørsler'}${missingMine ? ` · <span class="warntxt">⚠ ${missingMine} mangler plads</span>` : ''}</summary>${h}</details>`;
 }
 function weekText(){
   const D = S.data, byId = Object.fromEntries(D.children.map(c => [c.id, c]));
@@ -331,48 +243,129 @@ function weekText(){
   return lines.join('\n');
 }
 
-function teamHTML(){
-  if (!S.teams.length) return `<div class="empty">Du er ikke tilknyttet nogen hold endnu.<br>Bed en administrator om at invitere dig.${S.me.is_admin ? '<br><br><button data-act="goadmin" class="primary">Gå til administration</button>' : ''}</div>`;
-  const D = S.data;
-  if (!D) return `<div class="empty">Henter …</div>`;
-  const todayKey = isoWeekKey(new Date()), todayIdx = (new Date().getDay() + 6) % 7;
+function weekHTML(){
+  const D = S.data, todayKey = isoWeekKey(new Date()), todayIdx = (new Date().getDay() + 6) % 7;
+  const mon = weekMonday(S.week), sun = dayDate(S.week, 6);
+  let h = `<div class="pagehead"><div><h2>${esc(D.team.name)}</h2>
+    <div class="sub">Uge ${wkNum(S.week)} · ${fmtDay(mon)} – ${fmtDay(sun)} ${sun.getUTCFullYear()}</div>
+    <div class="sub">Aktivitetens uger: ${esc(periodText(D.team.weeks))}</div></div></div>`;
   if (!D.team.active){
-    const nextR = D.team.weeks.filter(r => r.from > S.week).sort((a, b) => a.from < b.from ? -1 : 1)[0];
-    const prevR = D.team.weeks.filter(r => r.to < S.week).sort((a, b) => a.to < b.to ? 1 : -1)[0];
-    return `<div class="card empty"><strong>${esc(D.team.name)}</strong> har ingen aktivitet i uge ${wkNum(S.week)}.<br><br>
-      ${prevR ? `<button type="button" data-act="gowk" data-week="${prevR.to}">← Forrige aktive uge (${wkNum(prevR.to)})</button> ` : ''}
-      ${nextR ? `<button type="button" data-act="gowk" data-week="${nextR.from}">Næste aktive uge (${wkNum(nextR.from)}) →</button> ` : ''}
-      ${!prevR && !nextR ? 'Der er ikke flere aktive uger.<br><br>' : ''}
-      ${isTeamAdmin() ? `<br><br><button type="button" class="primary" data-act="addthisweek">Tilføj uge ${wkNum(S.week)}</button>` : ''}</div>
-      <div class="panels">${childrenPanel(D)}${membersPanel(D)}${isTeamAdmin() ? settingsPanel(D) : ''}</div>`;
+    const prev = prevRange(D.team.weeks, S.week), next = nextRange(D.team.weeks, S.week);
+    return h + `<div class="card empty"><strong>${esc(D.team.name)}</strong> kører ikke i uge ${wkNum(S.week)}.<br><br>
+      ${prev ? `<button type="button" data-act="gowk" data-week="${prev.to}">← Forrige uge med aktivitet (${wkNum(prev.to)})</button> ` : ''}
+      ${next ? `<button type="button" data-act="gowk" data-week="${next.from}">Næste uge med aktivitet (${wkNum(next.from)}) →</button> ` : ''}
+      ${!prev && !next ? 'Der er ikke flere uger med aktivitet.' : ''}
+      ${isTeamAdmin() ? `<br><br><button type="button" class="primary" data-act="addthisweek">Tilføj uge ${wkNum(S.week)} til aktiviteten</button>` : ''}</div>`;
   }
   const rideKey = new Set(D.cars.flatMap(c => c.riders.map(r => `${r}-${c.day}-${c.dir}`)));
-  const total = D.needs.length, got = D.needs.filter(n => rideKey.has(`${n.child_id}-${n.day}-${n.dir}`)).length;
-  let h = myOverview(D);
-  h += `<div class="summary"><span>${total ? `<strong>${total}</strong> behov for kørsel i ugen · ${got} har plads${total > got ? ` · <span class="warntxt">${total - got} mangler</span>` : ' ✓'}` : 'Ingen børn har behov for kørsel i denne uge'}</span>
-    <span class="btns">${total > got && D.cars.length ? `<button type="button" class="primary small" data-act="allocweek">Fordel automatisk</button>` : ''}
-    <button type="button" class="small" data-act="copyprev" title="Opretter dine biler fra sidste uge igen (uden børn)">Kopiér mine biler fra forrige uge</button>
-    <button type="button" class="small" data-act="copyweek" title="Kopiér ugens plan som tekst til fx en beskedgruppe">Kopiér som tekst</button></span></div>`;
+  const total = D.needs.length, got = D.needs.filter(n => rideKey.has(`${n.child_id}-${n.day}-${n.dir}`)).length, miss = total - got;
+  h += myOverview(D);
+  h += `<div class="summary"><div class="stats">
+      <div class="stat"><b>${total}</b><span>har behov</span></div>
+      <div class="stat ok"><b>${got}</b><span>har plads</span></div>
+      <div class="stat ${miss ? 'warn' : 'ok'}"><b>${miss}</b><span>${miss ? '⚠ mangler plads' : 'mangler plads'}</span></div></div>
+    <div class="btns">${miss && D.cars.length ? `<button type="button" class="primary" data-act="allocweek">Fordel automatisk</button>` : ''}
+    <button type="button" data-act="copyprev" title="Opretter dine biler fra sidste uge igen (uden børn)">Kopiér mine biler fra forrige uge</button>
+    <button type="button" data-act="copyweek" title="Kopiér ugens plan som tekst til fx en beskedgruppe">Kopiér som tekst</button></div></div>`;
   h += `<div class="grid">` + D.team.days.map(i => `<div class="day${S.week === todayKey && i === todayIdx ? ' today' : ''}">
-    <h3>${DAYS[i]}<small>${fmtDay(dayDate(S.week, i))}</small></h3>${DIRS.map(([dir, label]) => slotHTML(i, dir, label)).join('')}</div>`).join('') + `</div>`;
-  h += `<div class="panels">${childrenPanel(D)}${membersPanel(D)}${statsPanel()}${isTeamAdmin() ? settingsPanel(D) : ''}</div>`;
+    <h3>${DAYS[i]}<small>${fmtDay(dayDate(S.week, i))}</small></h3>${DIRS.map(([dir]) => slotHTML(i, dir)).join('')}</div>`).join('') + `</div>`;
   return h;
 }
 
-// ---------- konto & biler ----------
+// ---------- sidebar: stamdata, medlemmer, indstillinger ----------
+const panel = (key, title, body) => `<details class="panel" data-key="${key}"${openKeys.has(key) ? ' open' : ''}><summary>${title}</summary>${body}</details>`;
+
+function needsForm(c, D){
+  const st = new Set((D.standing[c.id] || []).map(x => `${x.day}-${x.dir}`)), k = 'n-' + c.id;
+  return `<details class="add" data-key="${k}"${openKeys.has(k) ? ' open' : ''}><summary>${esc(c.name)} – fast behov</summary>
+    <form class="form" data-form="childneeds" data-child="${c.id}"><table><tr><th></th><th>Afleveres</th><th>Hentes</th></tr>` +
+    D.team.days.map(i => `<tr><td>${DAYS[i]}</td>` + ['aflever', 'hent'].map(dir =>
+      `<td><input type="checkbox" aria-label="${DAYS[i]} ${dirName(dir)}" name="n${i}-${dir}" ${st.has(i + '-' + dir) ? 'checked' : ''}></td>`).join('') + `</tr>`).join('') +
+    `</table><button class="primary">Gem</button></form></details>`;
+}
+function kidsAndCarsPanel(D){
+  let h = `<h4 class="sub">🧒 Børn <small>(i denne aktivitet)</small></h4>`;
+  if (!D.children.length) h += `<p class="muted">Der er ikke tilføjet nogen børn endnu.</p>`;
+  else h += `<form class="form" data-form="mychildren"><div class="hint">Vælg dine egne børn, så de bliver markeret i ugeplanen.</div>` +
+    D.children.map(c => `<label class="check"><input type="checkbox" name="c${c.id}" ${isMine(c) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') +
+    `<button class="primary">Gem mine børn</button></form>`;
+  const editable = D.children.filter(canEditChild);
+  if (editable.length) h += `<div class="hint spaced">Fast behov for kørsel: vælg de dage og retninger, barnet normalt skal have kørsel. Nye børn starter med alle dage. Enkelte uger ændres i ugeplanen.</div>` +
+    editable.map(c => needsForm(c, D)).join('');
+  if (isTeamAdmin()) h += `<form class="form spaced" data-form="addchildren"><label>Tilføj børn – fornavn og efternavn (flere adskilles med komma)<input name="names" placeholder="Ida Nielsen, Agnes Holm" required></label><button class="primary">Tilføj børn</button></form>
+    <div class="chips">` + D.children.map(c => `<span class="chip">${childBtn(c, 'chipname')}<button type="button" class="x" title="Fjern barn" data-act="delchild" data-id="${c.id}" data-name="${esc(c.name)}">×</button></span>`).join('') + `</div>`;
+  h += `<h4 class="sub">🚗 Mine biler <small>(bruges i alle aktiviteter)</small></h4>
+    <div class="hint">Opret de biler, du kører med. Pladser = børn du kan have med ud over dig selv. Hver dag vælger du selv, hvor mange pladser du tilbyder.</div>`;
+  h += S.vehicles.length ? S.vehicles.map(v => `<form class="row vehicle" data-form="vehicle" data-id="${v.id}">
+      <label>Navn<input name="name" value="${esc(v.name)}" maxlength="40" required></label><label>Pladser<input name="capacity" type="number" min="1" max="8" value="${v.capacity}"></label>
+      <button class="primary">Gem</button><button type="button" class="danger" data-act="delvehicle" data-id="${v.id}" data-name="${esc(v.name)}">Slet</button></form>`).join('')
+    : '<p class="muted">Du har ingen biler endnu.</p>';
+  h += `<form class="row vehicle" data-form="vehicle"><label>Ny bil<input name="name" placeholder="fx Volvo V70" maxlength="40" required></label>
+      <label>Pladser<input name="capacity" type="number" min="1" max="8" value="4"></label><button class="primary">Tilføj bil</button></form>`;
+  return panel('p-kids', '🧒🚗 Børn og biler', h);
+}
+function membersPanel(D){
+  const ta = isTeamAdmin();
+  let h = `<table class="t"><tr><th>Navn</th><th>Rolle</th><th></th></tr>` + D.members.map(m => `<tr><td>${esc(m.name)}${m.invited ? ' <span class="tag warn">inviteret</span>' : ''}
+      <div class="hint">${m.phone ? phoneLink(m.phone) : ''}${m.email ? (m.phone ? ' · ' : '') + esc(m.email) : ''}</div></td>
+      <td>${ta ? `<select aria-label="Rolle" data-act-change="role" data-uid="${m.id}"><option value="member"${m.role === 'member' ? ' selected' : ''}>Medlem</option><option value="admin"${m.role === 'admin' ? ' selected' : ''}>Aktivitetsadmin</option></select>` : (m.role === 'admin' ? 'Aktivitetsadmin' : 'Medlem')}</td>
+      <td class="r">${ta || m.id === S.me.id ? `<button type="button" class="x" title="${m.id === S.me.id ? 'Forlad aktiviteten' : 'Fjern fra aktiviteten'}" data-act="delmember" data-uid="${m.id}" data-self="${m.id === S.me.id ? 1 : 0}">✕</button>` : ''}</td></tr>`).join('') + `</table>`;
+  if (ta) h += `<form class="form" data-form="invite"><div class="hint">Invitér en forælder – de får et link på mail til at oprette en adgangskode.</div>
+    <div class="row"><label>E-mail<input name="email" type="email" required></label><label>Navn (valgfrit)<input name="name" maxlength="60"></label></div>
+    <div class="row"><label>Rolle<select name="role"><option value="member">Medlem</option><option value="admin">Aktivitetsadmin</option></select></label><button class="primary">Send invitation</button></div></form>${linkBox(S.link)}`;
+  return panel('p-members', `👥 Medlemmer (${D.members.length})`, h);
+}
+function settingsPanel(D){
+  const sole = D.team.weeks.length === 1;
+  const h = `<form class="form" data-form="teamsettings"><label>Aktivitetens navn<input name="name" value="${esc(D.team.name)}" maxlength="60" required></label>
+    <div class="hint">Ugedage med samkørsel</div><div class="chips">` +
+    DAYS.map((d, i) => `<label class="check"><input type="checkbox" name="d${i}" ${D.team.days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('') +
+    `</div><button class="primary">Gem</button></form>
+    <h4 class="sub">🕒 Tidspunkter</h4><div class="hint">Standard for alle uger. Enkelte uger ændres i ugeplanen.</div>
+    <form class="form" data-form="teamtimes"><table><tr><th></th><th>Afleveringstid</th><th>Hentetid</th></tr>` +
+    D.team.days.map(i => `<tr><td>${DAYS[i]}</td>` + ['aflever', 'hent'].map(dir => {
+      const x = (D.time_defaults || []).find(t => t.day === i && t.dir === dir);
+      return `<td><input type="time" aria-label="${DAYS[i]} ${dirName(dir)}" name="t${i}-${dir}" value="${x ? esc(x.time) : ''}"></td>`; }).join('') + `</tr>`).join('') +
+    `</table><button class="primary">Gem tider</button></form>
+    <h4 class="sub">📅 Uger</h4><div class="hint">De uger aktiviteten kører. Der skal være mindst én.</div>` +
+    (D.team.weeks.length ? `<div class="chips">` + D.team.weeks.map((r, i) =>
+      `<span class="chip">${esc(fmtRange(r))}${sole ? '' : `<button type="button" class="x" title="Fjern" data-act="delrange" data-i="${i}">×</button>`}</span>`).join('') + `</div>`
+      : `<div class="callout">Aktiviteten har ingen valgte uger og kører derfor alle uger. Tilføj de uger, den skal køre.</div>`) +
+    `<form class="row" data-form="addweeks"><label>År<input name="year" type="number" min="2000" max="2100" value="${wkYear(S.week)}" required></label>
+      <label>Uger (fx 10-12, 15)<input name="weeks" placeholder="10-12, 15" required></label><button class="primary">Tilføj uger</button></form>`;
+  return panel('p-set', '⚙️ Aktivitetens indstillinger', h);
+}
+function statsPanel(){
+  const st = S.stats;
+  return panel('p-stats', '📊 Kørselsoversigt', `<div class="hint">Alle uger</div><table class="t"><tr><th>Chauffør</th><th class="r">Ture</th><th class="r">Børn kørt</th></tr>` +
+    st.drivers.map(d => `<tr><td>${esc(d.name)}</td><td class="r">${d.driven}</td><td class="r">${d.carried}</td></tr>`).join('') + `</table>
+    <table class="t"><tr><th>Barn</th><th class="r">Gange med i bil</th></tr>` +
+    st.children.map(c => `<tr><td>${esc(c.name)}</td><td class="r">${c.rode}</td></tr>`).join('') + `</table>`);
+}
+function sidebarHTML(){
+  const D = S.data;
+  if (!D) return '';
+  return `<aside class="sidebar" aria-label="Stamdata og indstillinger">${kidsAndCarsPanel(D)}${membersPanel(D)}${isTeamAdmin() ? settingsPanel(D) : ''}${S.stats ? statsPanel() : ''}</aside>`;
+}
+
+function teamHTML(){
+  if (!S.teams.length) return `<main><div class="empty">Du er ikke tilknyttet nogen aktiviteter endnu.<br>Bed en administrator om at invitere dig.${S.me.is_admin ? '<br><br><button data-act="goadmin" class="primary">Gå til administration</button>' : ''}</div></main>`;
+  if (!S.data) return `<main><div class="empty">Henter …</div></main>`;
+  return `<div class="layout${S.sidebar ? '' : ' nosidebar'}">${S.sidebar ? sidebarHTML() : ''}<main>${weekHTML()}</main></div>`;
+}
+
+// ---------- konto ----------
 function accountHTML(){
   return `<div class="card"><h2>Min konto</h2><p class="hint">${esc(S.me.email)}</p>
     ${S.me.phone ? '' : '<div class="error">Tilføj dit telefonnummer for at komme videre – så de andre forældre kan kontakte dig om kørsel.</div>'}
     <form class="row" data-form="account"><label>Navn<input name="name" value="${esc(S.me.name)}" maxlength="60" required></label>
     <label>Telefonnummer<input name="phone" type="tel" autocomplete="tel" value="${esc(fmtPhone(S.me.phone))}" placeholder="12 34 56 78" required></label><button class="primary">Gem</button></form>
-    <p class="hint">Navn og telefonnummer vises for medlemmer af de hold, du er med i.</p></div>
-  <div class="card"><h2>Mine biler</h2>
-    <p class="hint">Opret de biler, du kører med. Pladser = børn du kan have med ud over dig selv. Hver dag vælger du selv, hvor mange pladser du tilbyder.</p>
-    ${S.vehicles.length ? `<table class="t"><tr><th>Navn</th><th>Pladser</th><th></th></tr>` + S.vehicles.map(v => `<tr><td colspan="3"><form class="row" data-form="vehicle" data-id="${v.id}">
-      <label>Navn<input name="name" value="${esc(v.name)}" maxlength="40" required></label><label>Pladser<input name="capacity" type="number" min="1" max="8" value="${v.capacity}"></label>
-      <button class="primary">Gem</button><button type="button" class="danger" data-act="delvehicle" data-id="${v.id}" data-name="${esc(v.name)}">Slet</button></form></td></tr>`).join('') + `</table>` : '<p class="muted">Du har ingen biler endnu.</p>'}
-    <form class="row" data-form="vehicle"><label>Ny bil<input name="name" placeholder="fx Volvo V70" maxlength="40" required></label>
-      <label>Pladser<input name="capacity" type="number" min="1" max="8" value="4"></label><button class="primary">Tilføj bil</button></form></div>
+    <p class="hint">Navn og telefonnummer vises for medlemmer af de aktiviteter, du er med i.</p></div>
+  <div class="card"><h2>Udseende</h2><label class="row"><span>Visning<select data-act-change="theme" aria-label="Udseende">${['system', 'light', 'dark'].map(m =>
+      `<option value="${m}"${S.theme === m ? ' selected' : ''}>${THEME_ICON[m]} ${THEME_LABEL[m]}</option>`).join('')}</select></span></label>
+    <p class="hint">Automatisk følger din enheds indstilling. Valget gemmes i denne browser.</p></div>
+  <div class="card"><h2>Børn og biler</h2><p class="hint">Dine børn og biler opretter du én gang i sidebjælken i ugeplanen.</p>
+    <button type="button" class="primary" data-act="gocars">Gå til børn og biler</button></div>
   <div class="card"><h2>Skift adgangskode</h2><form class="form" data-form="password">
     <label>Nuværende adgangskode<input name="current" type="password" autocomplete="current-password" required></label>
     <label>Ny adgangskode (mindst 8 tegn)<input name="new" type="password" minlength="8" autocomplete="new-password" required></label>
@@ -384,22 +377,27 @@ function adminHTML(){
   const A = S.admin;
   if (!A) return `<div class="empty">Henter …</div>`;
   return `${A.mail_configured ? '' : '<div class="error">Mail er ikke sat op på serveren – invitationslinks skal sendes manuelt (de vises her).</div>'}
-  <div class="card"><h2>Hold</h2><table class="t"><tr><th>Navn</th><th class="r">Medlemmer</th><th class="r">Børn</th><th></th></tr>` +
-    A.teams.map(t => `<tr><td>${esc(t.name)}</td><td class="r">${t.members}</td><td class="r">${t.children}</td>
-      <td class="r"><button type="button" class="x" title="Slet hold" data-act="delteam" data-id="${t.id}" data-name="${esc(t.name)}">✕</button></td></tr>`).join('') + `</table>
-    <form class="row" data-form="newteam"><label>Nyt hold<input name="name" maxlength="60" required placeholder="fx U11 piger"></label><button class="primary">Opret hold</button></form>
-    <p class="hint">Du bliver selv holdadministrator for nye hold. Administratorer ser kun holdenes indhold, hvis de er medlem.</p></div>
+  <div class="card"><h2>Aktiviteter</h2><table class="t"><tr><th>Navn</th><th>Uger</th><th class="r">Medlemmer</th><th class="r">Børn</th><th></th></tr>` +
+    A.teams.map(t => `<tr><td>${esc(t.name)}</td><td>${esc(periodText(t.weeks))}</td><td class="r">${t.members}</td><td class="r">${t.children}</td>
+      <td class="r"><button type="button" class="x" title="Slet aktivitet" data-act="delteam" data-id="${t.id}" data-name="${esc(t.name)}">✕</button></td></tr>`).join('') + `</table>
+    <h3>Ny aktivitet</h3>
+    <form class="form" data-form="newteam"><label>Navn<input name="name" maxlength="60" required placeholder="fx Fodboldskole U11"></label>
+      <div class="hint">Ugedage med samkørsel</div><div class="chips">` + DAYS.map((d, i) => `<label class="check"><input type="checkbox" name="d${i}" ${i < 5 ? 'checked' : ''}> ${d}</label>`).join('') + `</div>
+      <div class="row"><label>År<input name="year" type="number" min="2000" max="2100" value="${new Date().getFullYear()}" required></label>
+      <label>Uger aktiviteten kører (fx 10-12, 15)<input name="weeks" placeholder="10-12, 15" required></label></div>
+      <button class="primary">Opret aktivitet</button></form>
+    <p class="hint">Du bliver selv administrator for aktiviteten. Flere år kan tilføjes bagefter i aktivitetens indstillinger. Administratorer ser kun en aktivitets indhold, hvis de er medlem.</p></div>
   <div class="card"><h2>Invitér bruger</h2><form class="form" data-form="admininvite">
     <div class="row"><label>E-mail<input name="email" type="email" required></label><label>Navn (valgfrit)<input name="name" maxlength="60"></label></div>
-    <div class="row"><label>Hold<select name="team_id"><option value="">(ingen hold endnu)</option>${A.teams.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select></label>
-    <label>Rolle på holdet<select name="role"><option value="member">Medlem</option><option value="admin">Holdadmin</option></select></label></div>
+    <div class="row"><label>Aktivitet<select name="team_id"><option value="">(ingen aktivitet endnu)</option>${A.teams.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select></label>
+    <label>Rolle i aktiviteten<select name="role"><option value="member">Medlem</option><option value="admin">Aktivitetsadmin</option></select></label></div>
     <label class="check"><input type="checkbox" name="is_admin"> Gør til administrator for hele systemet</label>
     <button class="primary">Send invitation</button></form>${linkBox(S.link)}
-    <p class="hint">Findes e-mailen allerede, bliver brugeren blot tilføjet til holdet.</p></div>
-  <div class="card"><h2>Brugere (${A.users.length})</h2><table class="t"><tr><th>Bruger</th><th>Hold</th><th></th></tr>` +
+    <p class="hint">Findes e-mailen allerede, bliver brugeren blot tilføjet til aktiviteten.</p></div>
+  <div class="card"><h2>Brugere (${A.users.length})</h2><table class="t"><tr><th>Bruger</th><th>Aktiviteter</th><th></th></tr>` +
     A.users.map(u => `<tr><td>${esc(u.name || '–')}<div class="hint">${esc(u.email)}${u.phone ? ' · ' + esc(fmtPhone(u.phone)) : ''}</div>
       ${u.is_admin ? '<span class="tag">Admin</span> ' : ''}${u.invited ? '<span class="tag warn">Inviteret</span> ' : ''}${u.active ? '' : '<span class="tag warn">Deaktiveret</span>'}</td>
-      <td><div class="chips">${u.teams.map(t => `<span class="chip">${esc(t.name)}${t.role === 'admin' ? ' ★' : ''}<button type="button" class="x" title="Fjern fra holdet" data-act="admrmmember" data-team="${t.id}" data-uid="${u.id}">×</button></span>`).join('')}</div></td>
+      <td><div class="chips">${u.teams.map(t => `<span class="chip">${esc(t.name)}${t.role === 'admin' ? ' ★' : ''}<button type="button" class="x" title="Fjern fra aktiviteten" data-act="admrmmember" data-team="${t.id}" data-uid="${u.id}">×</button></span>`).join('')}</div></td>
       <td class="r"><button type="button" data-act="userlink" data-id="${u.id}">${u.invited ? 'Send invitation igen' : 'Nulstil kode'}</button>
       ${u.id === S.me.id ? '' : `<button type="button" data-act="useractive" data-id="${u.id}" data-v="${u.active ? 0 : 1}">${u.active ? 'Deaktiver' : 'Aktiver'}</button>
       <button type="button" data-act="useradmin" data-id="${u.id}" data-v="${u.is_admin ? 0 : 1}">${u.is_admin ? 'Fjern admin' : 'Gør til admin'}</button>
@@ -415,33 +413,40 @@ function modalHTML(){
     <button type="button" class="x close" data-act="closemodal" aria-label="Luk">✕</button>
     <h2>${esc(c.name)}</h2><div class="hint">Forældre</div>` +
     (parents.length ? `<ul class="plist">` + parents.map(p => `<li><strong>${esc(p.name)}</strong><br>${phoneLink(p.phone)}</li>`).join('') + `</ul>`
-      : `<p class="muted">Ingen forældre er knyttet til barnet endnu. Forældre markerer deres børn under “Børn”.</p>`) +
+      : `<p class="muted">Ingen forældre er knyttet til barnet endnu. Forældre markerer deres børn under “Børn og biler”.</p>`) +
     `</div></div>`;
 }
 
 // ---------- ramme ----------
 function headerHTML(){
-  let nav = '';
+  let nav = '', toggle = '';
   if (S.view === 'team' && S.teams.length){
-    const mon = weekMonday(S.week), fri = dayDate(S.week, 6);
-    nav = `${S.teams.length > 1 ? `<select data-act-change="team">${S.teams.map(t => `<option value="${t.id}"${t.id === S.teamId ? ' selected' : ''}>${esc(t.name)}</option>`).join('')}</select>` : `<strong>${esc(team().name)}</strong>`}
+    const sun = dayDate(S.week, 6);
+    toggle = `<button type="button" class="iconbtn" data-act="togglesidebar" aria-expanded="${S.sidebar}" aria-label="${S.sidebar ? 'Skjul' : 'Vis'} sidebjælken" title="Børn, biler, medlemmer og indstillinger">☰</button>`;
+    nav = `${S.teams.length > 1 ? `<select aria-label="Aktivitet" data-act-change="team">${S.teams.map(t => `<option value="${t.id}"${t.id === S.teamId ? ' selected' : ''}>${esc(t.name)}</option>`).join('')}</select>` : `<strong class="actname">${esc(team().name)}</strong>`}
       <div class="weeknav"><button type="button" data-act="prev" aria-label="Forrige uge">‹</button>
-      <div class="label">Uge ${parseInt(S.week.slice(6), 10)}<small>${fmtDay(mon)} – ${fmtDay(fri)} ${fri.getUTCFullYear()}</small></div>
-      <button type="button" data-act="next" aria-label="Næste uge">›</button><button type="button" data-act="today">I dag</button></div>`;
+      <div class="label">Uge ${wkNum(S.week)}<small>${fmtDay(weekMonday(S.week))} – ${fmtDay(sun)} ${sun.getUTCFullYear()}</small></div>
+      <button type="button" data-act="next" aria-label="Næste uge">›</button>
+      ${teamWeeks().length ? '<button type="button" data-act="start" title="Gå til aktivitetens første uge">Start</button>' : ''}</div>`;
   } else if (S.view !== 'team') nav = `<button type="button" data-act="gohome">← Tilbage til ugeplan</button>`;
-  return `<header><h1 data-act="gohome">🚗 Samkørsel</h1>${nav}<div class="spacer usermenu"><span class="hint">${esc(S.me.name || S.me.email)}</span>
-    <button type="button" data-act="goacct">Konto & biler</button>${S.me.is_admin ? '<button type="button" data-act="goadmin">Administration</button>' : ''}
+  return `<header>${toggle}<h1 data-act="gohome">🚗 Samkørsel</h1>${nav}<div class="spacer usermenu"><span class="hint">${esc(S.me.name || S.me.email)}</span>
+    <button type="button" class="iconbtn" data-act="theme" title="Udseende: ${THEME_LABEL[S.theme]} (tryk for at skifte)" aria-label="Skift udseende. Nu: ${THEME_LABEL[S.theme]}">${THEME_ICON[S.theme]}</button>
+    <button type="button" data-act="goacct">Konto</button>${S.me.is_admin ? '<button type="button" data-act="goadmin">Administration</button>' : ''}
     <button type="button" data-act="logout">Log ud</button></div></header>`;
 }
 function render(){
   if (S.me && !S.me.phone && S.view === 'team') S.view = 'account';
+  const y = window.scrollY, sb = document.querySelector('.sidebar'), sbTop = sb ? sb.scrollTop : 0;
   let h;
   if (S.view === 'login') h = loginHTML();
   else if (S.view === 'accept') h = acceptHTML();
-  else h = headerHTML() + `<main>${S.view === 'account' ? accountHTML() : S.view === 'admin' ? adminHTML() : teamHTML()}</main>`;
+  else h = headerHTML() + (S.view === 'team' ? teamHTML() : `<main>${S.view === 'account' ? accountHTML() : adminHTML()}</main>`);
   if (S.modal && S.view === 'team') h += modalHTML();
   if (S.version && S.view !== 'login' && S.view !== 'accept') h += `<footer class="foot">Samkørsel v${esc(S.version)} · MIT-licens</footer>`;
   $('#app').innerHTML = h;
+  const nsb = document.querySelector('.sidebar');
+  if (nsb) nsb.scrollTop = sbTop;
+  window.scrollTo(0, y);
   if (S.me) setHash();
 }
 
@@ -452,6 +457,9 @@ document.addEventListener('toggle', e => {
   const k = e.target.dataset && e.target.dataset.key;
   if (k) e.target.open ? openKeys.add(k) : openKeys.delete(k);
 }, true);
+const goWeek = w => { S.week = w; return act(() => Promise.resolve()); };
+const allocMsg = r => toast(r.placed ? `${r.placed} placeret${r.missing ? `, ${r.missing} mangler stadig plads` : ''}` :
+  (r.missing ? `Ingen kunne placeres – ${r.missing} mangler plads (ingen ledige pladser)` : 'Alle med behov har allerede plads'), !r.missing);
 
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
@@ -464,15 +472,18 @@ document.addEventListener('click', e => {
     case 'gohome': return goView('team');
     case 'goacct': return goView('account');
     case 'goadmin': return goView('admin');
+    case 'gocars': S.sidebar = true; store.set('sk_sidebar', '1'); openKeys.add('p-kids');
+      return goView('team').then(() => { const el = document.querySelector('[data-key="p-kids"]'); if (el) el.scrollIntoView({block: 'start'}); });
+    case 'togglesidebar': S.sidebar = !S.sidebar; store.set('sk_sidebar', S.sidebar ? '1' : '0'); return render();
+    case 'theme': setTheme(nextTheme(S.theme)); return render();
     case 'forgot': S.forgot = true; return render();
     case 'back': S.forgot = false; return render();
     case 'logout': return api('POST', '/api/logout').finally(() => { S.me = null; S.view = 'login'; S.msg = ''; history.replaceState(null, '', location.pathname); render(); });
-    case 'prev': S.week = shiftWeek(S.week, -1); return act(() => Promise.resolve());
-    case 'next': S.week = shiftWeek(S.week, 1); return act(() => Promise.resolve());
-    case 'today': S.week = defaultWeek(); return act(() => Promise.resolve());
+    case 'prev': return goWeek(shiftWeek(S.week, -1));
+    case 'next': return goWeek(shiftWeek(S.week, 1));
+    case 'start': { const w = startWeek(teamWeeks()); if (w) return goWeek(w); return; }
     case 'copy': return navigator.clipboard.writeText(d.text).then(() => toast('Link kopieret', true), () => toast('Kunne ikke kopiere – markér linket manuelt'));
     case 'dismisslink': S.link = null; return render();
-    case 'delcar': if (confirmed('Fjern denne bil og dens passagerer?')) act(() => api('DELETE', `/api/teams/${t}/cars/${d.id}`)); return;
     case 'alloc': return act(async () => allocMsg(await api('POST', `/api/teams/${t}/allocate`, {week: S.week, day: +d.day, dir: d.dir})));
     case 'allocweek': return act(async () => allocMsg(await api('POST', `/api/teams/${t}/allocate`, {week: S.week})));
     case 'noneed': return act(() => api('POST', `/api/teams/${t}/needs`, {child_id: +d.child, week: S.week, day: +d.day, dir: d.dir, needed: false}));
@@ -482,21 +493,21 @@ document.addEventListener('click', e => {
       toast(r.copied ? `${r.copied} bil${r.copied > 1 ? 'er' : ''} kopieret fra forrige uge` : 'Ingen biler at kopiere fra forrige uge', !!r.copied);
     });
     case 'resettime': return act(() => api('POST', `/api/teams/${t}/times/week`, {week: S.week, day: +d.day, dir: d.dir, time: ''}), 'Tid nulstillet');
-    case 'gowk': S.week = d.week; return act(() => Promise.resolve());
+    case 'gowk': return goWeek(d.week);
     case 'addthisweek': return saveWeeks([...S.data.team.weeks, {from: S.week, to: S.week}]);
     case 'delrange': return saveWeeks(S.data.team.weeks.filter((_, i) => i !== +d.i));
-    case 'allweeks': if (confirmed('Lad holdet køre alle uger igen?')) saveWeeks([]); return;
+    case 'delcar': if (confirmed('Fjern denne bil og dens passagerer?')) act(() => api('DELETE', `/api/teams/${t}/cars/${d.id}`)); return;
     case 'delrider': return act(() => api('DELETE', `/api/teams/${t}/cars/${d.car}/riders/${d.child}`));
-    case 'delchild': if (confirmed(`Fjern ${d.name} fra holdet?`)) act(() => api('DELETE', `/api/teams/${t}/children/${d.id}`)); return;
+    case 'delchild': if (confirmed(`Fjern ${d.name} fra aktiviteten?`)) act(() => api('DELETE', `/api/teams/${t}/children/${d.id}`)); return;
     case 'delmember': {
       const self = d.self === '1';
-      if (confirmed(self ? 'Forlad holdet? Dine biler på holdet fjernes.' : 'Fjern medlemmet fra holdet? Medlemmets biler på holdet fjernes.'))
+      if (confirmed(self ? 'Forlad aktiviteten? Dine biler i aktiviteten fjernes.' : 'Fjern medlemmet fra aktiviteten? Medlemmets biler i aktiviteten fjernes.'))
         act(() => api('DELETE', `/api/teams/${t}/members/${d.uid}`)); return;
     }
     case 'delvehicle': if (confirmed(`Slet ${d.name}? Den fjernes også fra alle ugeplaner.`)) act(() => api('DELETE', '/api/vehicles/' + d.id)); return;
-    case 'delteam': if (confirmed(`Slet holdet ${d.name} med alle børn og biler? Det kan ikke fortrydes.`)) act(() => api('DELETE', '/api/admin/teams/' + d.id)); return;
+    case 'delteam': if (confirmed(`Slet aktiviteten ${d.name} med alle børn og biler? Det kan ikke fortrydes.`)) act(() => api('DELETE', '/api/admin/teams/' + d.id)); return;
     case 'deluser': if (confirmed(`Slet ${d.name}? Det kan ikke fortrydes.`)) act(() => api('DELETE', '/api/admin/users/' + d.id)); return;
-    case 'admrmmember': if (confirmed('Fjern brugeren fra holdet?')) act(() => api('DELETE', `/api/teams/${d.team}/members/${d.uid}`)); return;
+    case 'admrmmember': if (confirmed('Fjern brugeren fra aktiviteten?')) act(() => api('DELETE', `/api/teams/${d.team}/members/${d.uid}`)); return;
     case 'useractive': return act(() => api('POST', '/api/admin/users/' + d.id, {active: d.v === '1'}));
     case 'useradmin': return act(() => api('POST', '/api/admin/users/' + d.id, {is_admin: d.v === '1'}));
     case 'userlink': return act(async () => {
@@ -506,13 +517,12 @@ document.addEventListener('click', e => {
   }
 });
 
-const allocMsg = r => toast(r.placed ? `${r.placed} placeret${r.missing ? `, ${r.missing} mangler stadig plads` : ''}` :
-  (r.missing ? `Ingen kunne placeres – ${r.missing} mangler plads (ingen ledige pladser)` : 'Alle med behov har allerede plads'), !r.missing);
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.modal){ S.modal = null; render(); } });
 document.addEventListener('change', e => {
   const el = e.target;
-  if (el.dataset.actChange === 'team'){ S.teamId = +el.value; return act(() => Promise.resolve()); }
+  if (el.dataset.actChange === 'team'){ S.teamId = +el.value; S.week = smartWeek(teamWeeks()); return act(() => Promise.resolve()); }
   if (el.dataset.actChange === 'role') return act(() => api('POST', `/api/teams/${S.teamId}/members/${el.dataset.uid}`, {role: el.value}));
+  if (el.dataset.actChange === 'theme'){ setTheme(el.value); return render(); }
   if (el.name === 'vehicle' && el.form && el.form.dataset.form === 'addcar'){
     const cap = +el.selectedOptions[0].dataset.cap, seats = el.form.elements.seats;
     seats.max = cap; seats.value = cap;
@@ -550,10 +560,10 @@ document.addEventListener('submit', async e => {
       {child_ids: Object.keys(v).filter(k => k[0] === 'c').map(k => +k.slice(1))}), 'Gemt');
     case 'childneeds': return act(() => api('POST', `/api/teams/${t}/children/${d.child}/needs`, {slots: Object.keys(v)
       .filter(k => /^n\d-(aflever|hent)$/.test(k)).map(k => ({day: +k[1], dir: k.slice(3)}))}), 'Gemt');
+    case 'addneed': return act(() => api('POST', `/api/teams/${t}/needs`, {child_id: +v.child, week: S.week, day: +d.day, dir: d.dir, needed: true}));
     case 'teamtimes': return act(() => api('POST', `/api/teams/${t}/times`, {times: Object.keys(v)
       .filter(k => /^t\d-(aflever|hent)$/.test(k) && v[k]).map(k => ({day: +k[1], dir: k.slice(3), time: v[k]}))}), 'Tider gemt');
     case 'weektime': return act(() => api('POST', `/api/teams/${t}/times/week`, {week: S.week, day: +d.day, dir: d.dir, time: v.time}), 'Tid gemt');
-    case 'addneed': return act(() => api('POST', `/api/teams/${t}/needs`, {child_id: +v.child, week: S.week, day: +d.day, dir: d.dir, needed: true}));
     case 'addweeks': {
       let add;
       try { add = parseWeekInput(v.year, v.weeks); } catch(err){ return toast(err.message); }
@@ -566,7 +576,13 @@ document.addEventListener('submit', async e => {
     case 'account': return act(() => api('POST', '/api/account', {name: v.name, phone: v.phone}), 'Gemt');
     case 'vehicle': return act(() => api('POST', '/api/vehicles', {id: d.id || undefined, name: v.name, capacity: v.capacity}), d.id ? 'Gemt' : 'Bil oprettet');
     case 'password': return act(async () => { await api('POST', '/api/password', {current: v.current, new: v.new}); f.reset(); }, 'Adgangskode skiftet');
-    case 'newteam': return act(() => api('POST', '/api/admin/teams', {name: v.name}));
+    case 'newteam': {
+      let weeks;
+      try { weeks = parseWeekInput(v.year, v.weeks); } catch(err){ return toast(err.message); }
+      const days = DAYS.map((_, i) => i).filter(i => 'd' + i in v);
+      if (!days.length) return toast('Vælg mindst én ugedag');
+      return act(() => api('POST', '/api/admin/teams', {name: v.name, days, weeks}), 'Aktivitet oprettet');
+    }
     case 'admininvite': return act(async () => {
       S.link = {...await api('POST', '/api/admin/invite', {email: v.email, name: v.name, team_id: v.team_id || null, role: v.role, is_admin: 'is_admin' in v}), email: v.email};
     });
@@ -585,6 +601,7 @@ async function boot(){
   try {
     await loadMe();
     S.view = ['account', 'admin'].includes(p.get('view')) && (p.get('view') !== 'admin' || S.me.is_admin) ? p.get('view') : 'team';
+    if (!S.vehicles.length) openKeys.add('p-kids');  // første gang: børn og biler er åbne, så man kan komme i gang
     await refresh();
   } catch(e){ S.view = 'login'; S.me = null; }
   render();

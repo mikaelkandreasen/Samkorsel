@@ -25,7 +25,9 @@ jobs:
       - name: Lint
         run: pip install ruff && ruff check .
       - name: Frontend-syntaks
-        run: node --check app/static/app.js
+        run: node --check app/static/app.js && node --check app/static/weeks.js
+      - name: Frontend-tests
+        run: node --test tests/frontend.test.js
 
   docker:
     runs-on: ubuntu-latest

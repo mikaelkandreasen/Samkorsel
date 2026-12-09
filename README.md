@@ -1,7 +1,7 @@
 # Samkørsel
 
 Selvhostet ugeplan til samkørsel til fodbold, skole og fritidsaktiviteter. Erstatter det fælles Excel-ark:
-forældre opretter deres biler, tilbyder pladser pr. dag og sætter børn med – med login, flere hold og invitationer.
+forældre opretter deres biler, tilbyder pladser pr. dag og sætter børn med – med login, flere aktiviteter og invitationer.
 
 - Ingen tredjepartsafhængigheder: kun Python-standardbiblioteket og SQLite
 - Kører i Docker, data i én SQLite-fil med automatisk backup
@@ -10,10 +10,10 @@ forældre opretter deres biler, tilbyder pladser pr. dag og sætter børn med �
 ## Funktioner
 
 **Roller**
-- **Administrator** (hele systemet): opretter hold, inviterer brugere, nulstiller adgangskoder, deaktiverer/sletter brugere.
-- **Holdadministrator** (fx træner): inviterer til og styrer sit eget hold – børn, medlemmer, ugedage og aktive uger.
+- **Administrator** (hele systemet): opretter aktiviteter, inviterer brugere, nulstiller adgangskoder, deaktiverer/sletter brugere.
+- **Aktivitetsadministrator** (fx træner): inviterer til og styrer sin egen aktivitet – børn, medlemmer, ugedage og aktive uger.
 - **Medlem** (forælder): opretter egne biler, tilbyder pladser og sætter børn med.
-- Man ser kun de hold, man er medlem af – også som administrator.
+- Man ser kun de aktiviteter, man er medlem af – også som administrator.
 
 **Biler og pladser**
 Hver bruger opretter sine biler (navn + antal pladser til børn ud over føreren). I ugeplanen vælger man pr. dag og retning
@@ -21,23 +21,23 @@ Hver bruger opretter sine biler (navn + antal pladser til børn ud over føreren
 Appen forhindrer overfyldte biler og sørger for, at et barn kun sidder i én bil pr. dag og retning.
 
 **Behov for kørsel og automatisk fordeling**
-Børn oprettes med behov for kørsel alle holdets dage (aflevering og hentning). Forældre og holdadministratorer justerer det
+Børn oprettes med behov for kørsel alle aktivitetens dage (aflevering og hentning). Forældre og holdadministratorer justerer det
 faste behov under "Børn", og enkelte uger i ugeplanen (×, "+ Behov for kørsel"). Ugeplanen viser pr. dag og retning, hvor mange
 der har behov, hvem der har plads, og hvem der mangler. Forældre og chauffører sætter børn på en bil, eller man trykker
 **Fordel automatisk** (for en dag/retning eller hele ugen). Fordelingen sætter først børn i deres egen forælders bil, samler
 søskende, respekterer antal pladser og flytter aldrig børn, der allerede er placeret.
 
 **Tidspunkter og overblik**
-Holdets indstillinger har afleveringstid og hentetid pr. ugedag, som en administrator kan ændre for en enkelt uge. "Mit overblik"
+Aktivitetens indstillinger har afleveringstid og hentetid pr. ugedag, som en administrator kan ændre for en enkelt uge. "Mit overblik"
 samler mine kørsler og mine børns kørsel (med chaufførens nummer). "Kopiér som tekst" lægger ugens plan på udklipsholderen til en
 beskedgruppe, og "Kopiér mine biler fra forrige uge" gentager dine biler.
 
 **Aktive uger**
-Et hold/en aktivitet kan sættes til bestemte uger (fx "10-12, 15") i holdets indstillinger. Uden valg kører holdet alle uger.
+En aktivitet kører i bestemte uger (fx "10-12, 15"). Ugerne vælges, når aktiviteten oprettes, og kan ændres i aktivitetens indstillinger. "Start" i toppen går til aktivitetens første uge.
 I uger uden aktivitet vises en besked med genvej til forrige/næste aktive uge, og der kan ikke oprettes biler.
 
 **Navne og telefonnumre**
-Børn registreres med fornavn og efternavn, og brugere angiver deres telefonnummer. Medlemmer af et hold kan se hinandens
+Børn registreres med fornavn og efternavn, og brugere angiver deres telefonnummer. Medlemmer af en aktivitet kan se hinandens
 navn og nummer: chaufførens nummer står på bilen, og et tryk på et barn viser forældrenes numre.
 
 ## Kom i gang
@@ -51,7 +51,7 @@ docker compose -f docker-compose.build.yml up -d --build
 - Er `ADMIN_PASSWORD` tom, skrives et engangslink til at vælge adgangskode i containerens log (`docker logs samkorsel`).
 - Er den sat, bruges den som adgangskode.
 
-Derefter: opret et hold under **Administration**, tilføj børnene, og invitér forældrene.
+Derefter: opret en aktivitet (med uger) under **Administration**, tilføj børnene, og invitér forældrene.
 
 ## Konfiguration
 
@@ -100,9 +100,9 @@ docker exec samkorsel python server.py --reset-link bruger@example.com
 ## Data, backup og persondata
 
 - Databasen er `/data/samkorsel.db` (volumen `samkorsel-data`). Appen tager automatisk en backup pr. døgn i `/data/backups`.
-- Appen indeholder **børns fulde navne** og **forældres navn, e-mail og telefonnummer** – kun synligt for medlemmer af samme hold.
+- Appen indeholder **børns fulde navne** og **forældres navn, e-mail og telefonnummer** – kun synligt for medlemmer af samme aktivitet.
   Den, der driver en instans, er dataansvarlig og skal selv sikre behandlingsgrundlag og information til de registrerede.
-  Sletter man et hold eller en bruger, slettes de tilknyttede data.
+  Sletter man en aktivitet eller en bruger, slettes de tilknyttede data.
 
 ## Sikkerhed
 
@@ -123,3 +123,8 @@ og vises nederst i appen. Udgivelser tagges `vX.Y.Z`, hvorefter GitHub Actions b
 ## Licens
 
 [MIT](LICENSE) © 2026 DIY_Solutions_By_Mikael
+
+## Brugerfladen
+
+Sidebjælken til venstre (☰) samler børn og biler (stamdata, oprettes én gang), medlemmer, aktivitetens indstillinger og kørselsoversigt.
+Udseende (automatisk, lys eller mørk) skiftes med knappen i toppen eller under Konto.
