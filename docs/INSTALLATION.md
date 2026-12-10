@@ -25,7 +25,7 @@ Uden mail virker appen stadig: administratoren ser invitationslinket i appen og 
 | `docker-compose.yml` | **Standard, bruges af Dockhand.** Henter et færdigt image fra GitHub. Der bygges intet på serveren. |
 | `docker-compose.build.yml` | Bygger imaget selv fra `Dockerfile` (udvikling eller egen server med build). |
 
-Imaget udgives automatisk, når en version tagges (`v1.4.0` osv.), eller manuelt via Actions → Release → Run workflow. Pakken `ghcr.io/<ejer>/samkorsel` skal sættes til **Public** på GitHub (**Package settings → Change visibility**), ellers skal Dockhand have login til `ghcr.io`.
+Imaget udgives automatisk, når en version tagges (`v1.4.1` osv.), eller manuelt via Actions → Release → Run workflow. Pakken `ghcr.io/<ejer>/samkorsel` skal sættes til **Public** på GitHub (**Package settings → Change visibility**), ellers skal Dockhand have login til `ghcr.io`.
 
 ### Fejlen `mkdir /root/.docker: read-only file system`
 
@@ -56,7 +56,7 @@ SMTP_PASSWORD=<SMTP-nøglen>
 SMTP_FROM=Samkørsel <samkorsel@example.com>
 ```
 
-Lad `ADMIN_PASSWORD` stå **tom**, så udskrives et engangslink i containerens log. Pin gerne `SAMKORSEL_VERSION` til en bestemt version (fx `1.4.0`) i stedet for `latest`.
+Lad `ADMIN_PASSWORD` stå **tom**, så udskrives et engangslink i containerens log. Pin gerne `SAMKORSEL_VERSION` til en bestemt version (fx `1.4.1`) i stedet for `latest`.
 
 5. **Deploy.** Containeren skal blive *running* og efter lidt tid *healthy*.
 6. Test på lokalnettet: `http://<server-ip>:666/api/healthz` skal svare `{"ok": true, "version": "…"}`.

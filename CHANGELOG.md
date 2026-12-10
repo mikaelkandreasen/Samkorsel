@@ -5,6 +5,12 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-10
+
+### Ændret
+- Ugedagene fylder hele sidens bredde og ombrydes til flere rækker på mindre skærme (mindst ca. 240 px pr. dag). Det er det samme, om sidebaren er åben eller lukket.
+- Sidebaren er nu et overlay oven på ugeplanen (lukkes med ✕, klik udenfor eller Escape) og er lukket som standard.
+
 ## [1.4.0] - 2026-12-09
 
 ### Ændret

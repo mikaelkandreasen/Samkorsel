@@ -15,7 +15,7 @@ const store = {
 const S = {version:'', modal:null, view:'login', me:null, teams:[], vehicles:[], teamId:null, week:SK.defaultWeek(),
            data:null, stats:null, admin:null, accept:null, msg:'', link:null, forgot:false, hashRead:false,
            theme: ['light','dark'].includes(store.get('sk_theme')) ? store.get('sk_theme') : 'system',
-           sidebar: store.get('sk_sidebar') ? store.get('sk_sidebar') === '1' : window.innerWidth >= 900};
+           sidebar: store.get('sk_sidebar') === '1'};
 const openKeys = new Set();
 const params = () => new URLSearchParams(location.hash.slice(1));
 function setHash(){
@@ -345,13 +345,13 @@ function statsPanel(){
 function sidebarHTML(){
   const D = S.data;
   if (!D) return '';
-  return `<aside class="sidebar" aria-label="Stamdata og indstillinger">${kidsAndCarsPanel(D)}${membersPanel(D)}${isTeamAdmin() ? settingsPanel(D) : ''}${S.stats ? statsPanel() : ''}</aside>`;
+  return `<div class="backdrop" data-act="togglesidebar"></div><aside class="sidebar" aria-label="Stamdata og indstillinger"><div class="sidehead"><strong>Børn, biler og indstillinger</strong><button type="button" class="x" data-act="togglesidebar" aria-label="Luk sidebjælken">✕</button></div>${kidsAndCarsPanel(D)}${membersPanel(D)}${isTeamAdmin() ? settingsPanel(D) : ''}${S.stats ? statsPanel() : ''}</aside>`;
 }
 
 function teamHTML(){
   if (!S.teams.length) return `<main><div class="empty">Du er ikke tilknyttet nogen aktiviteter endnu.<br>Bed en administrator om at invitere dig.${S.me.is_admin ? '<br><br><button data-act="goadmin" class="primary">Gå til administration</button>' : ''}</div></main>`;
   if (!S.data) return `<main><div class="empty">Henter …</div></main>`;
-  return `<div class="layout${S.sidebar ? '' : ' nosidebar'}">${S.sidebar ? sidebarHTML() : ''}<main>${weekHTML()}</main></div>`;
+  return `${S.sidebar ? sidebarHTML() : ''}<main>${weekHTML()}</main>`;
 }
 
 // ---------- konto ----------
@@ -517,7 +517,11 @@ document.addEventListener('click', e => {
   }
 });
 
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && S.modal){ S.modal = null; render(); } });
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (S.modal){ S.modal = null; render(); }
+  else if (S.sidebar && S.view === 'team'){ S.sidebar = false; store.set('sk_sidebar', '0'); render(); }
+});
 document.addEventListener('change', e => {
   const el = e.target;
   if (el.dataset.actChange === 'team'){ S.teamId = +el.value; S.week = smartWeek(teamWeeks()); return act(() => Promise.resolve()); }
