@@ -106,11 +106,11 @@ const periodText = weeks => weeks.length ? weeks.map(fmtRange).join(' · ') : 'I
 // ---------- login / invitation ----------
 function loginHTML(){
   if (S.forgot) return `<div class="center"><form class="authcard" data-form="forgot">
-    <h1>🚗 Glemt adgangskode</h1><p>Skriv din e-mail, så sender vi et link til at vælge en ny.</p>
+    <img class="logo" src="/logo.svg" alt="SAEM"><h1>Glemt adgangskode</h1><p>Skriv din e-mail, så sender vi et link til at vælge en ny.</p>
     <label>E-mail<input name="email" type="email" autocomplete="username" required></label>
     <button class="primary">Send link</button><button type="button" class="link" data-act="back">Tilbage til login</button></form></div>`;
   return `<div class="center"><form class="authcard" data-form="login">
-    <h1>🚗 Samkørsel</h1>
+    <img class="logo" src="/logo.svg" alt="SAEM"><h1>Samkørsel</h1>
     ${S.msg ? `<div class="error">${esc(S.msg)}</div>` : ''}
     <label>E-mail<input name="email" type="email" autocomplete="username" required></label>
     <label>Adgangskode<input name="password" type="password" autocomplete="current-password" required></label>
@@ -121,7 +121,7 @@ function loginHTML(){
 function acceptHTML(){
   const {info} = S.accept, invite = info.purpose === 'invite';
   return `<div class="center"><form class="authcard" data-form="accept">
-    <h1>${invite ? 'Velkommen til Samkørsel' : 'Vælg ny adgangskode'}</h1>
+    <img class="logo" src="/logo.svg" alt="SAEM"><h1>${invite ? 'Velkommen til Samkørsel' : 'Vælg ny adgangskode'}</h1>
     ${S.msg ? `<div class="error">${esc(S.msg)}</div>` : ''}
     <p>${esc(info.email)}</p>
     ${invite ? `<label>Dit navn (vises for de andre forældre)<input name="name" value="${esc(info.name)}" maxlength="60" required></label>` : ''}
@@ -429,7 +429,7 @@ function headerHTML(){
       <button type="button" data-act="next" aria-label="Næste uge">›</button>
       ${teamWeeks().length ? '<button type="button" data-act="start" title="Gå til aktivitetens første uge">Start</button>' : ''}</div>`;
   } else if (S.view !== 'team') nav = `<button type="button" data-act="gohome">← Tilbage til ugeplan</button>`;
-  return `<header>${toggle}<h1 data-act="gohome">🚗 Samkørsel</h1>${nav}<div class="spacer usermenu"><span class="hint">${esc(S.me.name || S.me.email)}</span>
+  return `<header>${toggle}<h1 data-act="gohome" title="Samkørsel"><img src="/logo-reverse.svg" alt="SAEM"></h1><span class="appname">Samkørsel</span>${nav}<div class="spacer usermenu"><span class="hint">${esc(S.me.name || S.me.email)}</span>
     <button type="button" class="iconbtn" data-act="theme" title="Udseende: ${THEME_LABEL[S.theme]} (tryk for at skifte)" aria-label="Skift udseende. Nu: ${THEME_LABEL[S.theme]}">${THEME_ICON[S.theme]}</button>
     <button type="button" data-act="goacct">Konto</button>${S.me.is_admin ? '<button type="button" data-act="goadmin">Administration</button>' : ''}
     <button type="button" data-act="logout">Log ud</button></div></header>`;

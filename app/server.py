@@ -1243,8 +1243,12 @@ STATIC_FILES = {
     "/weeks.js": ("weeks.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/logo.svg": ("logo.svg", "image/svg+xml"),
+    "/logo-reverse.svg": ("logo-reverse.svg", "image/svg+xml"),
+    "/fonts/SAEM-Normal-Regular.ttf": ("fonts/SAEM-Normal-Regular.ttf", "font/ttf"),
+    "/fonts/SAEM-Normal-Bold.ttf": ("fonts/SAEM-Normal-Bold.ttf", "font/ttf"),
 }
-CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; "
        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
 

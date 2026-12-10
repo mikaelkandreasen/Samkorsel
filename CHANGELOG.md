@@ -5,6 +5,13 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-10
+
+### Ændret
+- Udseendet følger SAEM-profilen: Navy, guld, mørk guld, sten, sand, skifer, dæmpet blå og streg som farver. Overskrifter i SAEM Normal (selvhostet, OFL-licens), brødtekst i Inter eller systemskrift, logo i sidehoved og login, SAEM-ikonet som favicon.
+- Mørk visning bruger navy som baggrund og guld som accent.
+- `Content-Security-Policy` har fået `font-src 'self'` til de selvhostede skrifter.
+
 ## [1.4.1] - 2026-12-10
 
 ### Ændret
