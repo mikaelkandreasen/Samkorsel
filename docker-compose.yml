@@ -38,6 +38,7 @@ services:
       BACKUP_KEEP: ${BACKUP_KEEP:-14}
       BACKUP_COPY_DIR: ${BACKUP_COPY_DIR:-}
       RETENTION_DAYS: ${RETENTION_DAYS:-365}
+      REMINDER_HOUR: ${REMINDER_HOUR:-17}
     volumes:
       - samkorsel-data:/data
       # Ekstern backup (anden disk/NAS): fjern # og sæt BACKUP_COPY_DIR=/backup-ekstern
