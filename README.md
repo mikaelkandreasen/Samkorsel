@@ -128,3 +128,7 @@ og vises nederst i appen. Udgivelser tagges `vX.Y.Z`, hvorefter GitHub Actions b
 
 Sidebjælken til venstre (☰) samler børn og biler (stamdata, oprettes én gang), medlemmer, aktivitetens indstillinger og kørselsoversigt.
 Udseende (automatisk, lys eller mørk) skiftes med knappen i toppen eller under Konto.
+
+## Sikker gennemførsel af kørsel
+
+Chaufføren (eller en administrator) registrerer hvert barn som hentet, afleveret eller mødte ikke op. En kørsel er først afsluttet, når alle børn er afsluttet, og uafklarede kørsler vises som en advarsel. Fjernes en bil, flyttes børnene automatisk til andre biler, og berørte forældre får besked. Aktivitetsadministratorer har overblik og en ændringslog. Se `docs/PLAN_V2.md` for det, der kommer senere.

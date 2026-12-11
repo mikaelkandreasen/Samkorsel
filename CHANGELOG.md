@@ -5,6 +5,27 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-11
+
+Bygget på et teknisk review. Prioritet: først sikkerhed og pålidelighed, så sporbarhed; kalender, push og avanceret fordeling ligger i `docs/PLAN_V2.md`.
+
+### Tilføjet
+- **Lukket kørselsflow:** chaufføren (eller en administrator) registrerer hvert barn som hentet, afleveret eller mødte ikke op. Kørslen vises som Undervejs, Afsluttet eller Uafklaret. Uafklarede kørsler efter dato vises som en tydelig advarsel for administratorer, chaufføren og barnets forældre. Et barn, der mødte ikke op, giver straks mail til forældre og administratorer.
+- **Aflysning med omfordeling:** når en bil fjernes (af chaufføren, ved sletning af bil, når et medlem forlader aktiviteten eller en bruger deaktiveres/slettes), flyttes børnene automatisk til andre biler samme dag og retning, hvis der er plads. Berørte forældre får mail, og administratorer får besked, hvis nogen mangler plads. Kun fremtidige kørsler berøres; historik bevares.
+- **Ændringslog** pr. aktivitet (administratorer) og **overblik** for aktivitetsadministratorer (børn, forældre, biler, pladser, mangler, uafklarede ture, forældre uden børn).
+- **Arkivering og automatisk sletning:** en afsluttet aktivitet kan arkiveres og slettes efter `RETENTION_DAYS` (standard 365).
+- **Backup:** integritetstjek af hver backup, valgfri ekstern kopi (`BACKUP_COPY_DIR`), backupstatus i Administration, mail til administratorer ved fejl, `--verify-backup`.
+- Retfærdig fordeling: ved lige gode biler vælges den chauffør, der hidtil har kørt færrest børn (påvirker aldrig plads eller søskende).
+- PWA-manifest (kan lægges på hjemmeskærmen). Ingen offline-lager af persondata.
+- `docs/PLAN_V2.md`: resten af reviewet som prioriteret plan.
+
+### Ændret
+- Compose er hærdet (skrivebeskyttet filsystem, ingen capabilities, no-new-privileges, ressourcegrænser) og `cloudflared` er pinnet til en fast version (`CLOUDFLARED_VERSION`).
+- Arkiverede aktiviteter er skjult for alle medlemmer.
+
+### Tests
+- 21 nye tests: statusflow og rettigheder, uafklarede ture, aflysning (flyttet, ingen plads, fuld bil), deaktivering, bil/medlem fjernet, barn slettet, log, fairness, tilfældige fordelingsscenarier (ingen overfyldte biler, ingen børn to steder, gentagelse ændrer intet), arkivering, opbevaring, backup og gendannelse på ren installation, genbrug og udløb af invitation, manifest.
+
 ## [1.4.2] - 2026-12-10
 
 ### Ændret

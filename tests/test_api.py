@@ -690,3 +690,336 @@ class CarTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+PAST, FUTURE = "2026-W02", "2027-W40"  # uge 2 2026 ligger altid i fortiden, uge 40 2027 i fremtiden
+_y, _w, _ = (server.today() - server.dt.timedelta(days=7)).isocalendar()
+RECENT = f"{_y}-W{_w:02d}"  # for 7-13 dage siden: inden for vinduet, hvor uafklarede ture vises
+
+
+class Recorder:
+    """Opsamler de mails, serveren ville have sendt (tests sender aldrig rigtig mail)."""
+
+    def __enter__(self):
+        self.sent, self.orig = [], server.queue_mails
+        server.queue_mails = lambda mails: self.sent.extend(m for m in mails if m[0])
+        return self
+
+    def __exit__(self, *a):
+        server.queue_mails = self.orig
+
+    def to(self, user_id_email):
+        return [m for m in self.sent if m[0] == user_id_email]
+
+
+def parent_email(admin, uid):
+    return next(u["email"] for u in admin.ok("GET", "/api/admin/overview")["users"] if u["id"] == uid)
+
+
+class ClosedLoopTests(unittest.TestCase):
+    """Lukket kørselsflow: status pr. barn, uafklarede ture, aflysning med omfordeling og besked."""
+
+    def setUp(self):
+        server._hits.clear()
+        self.admin = admin_client()
+        self.t = new_team(self.admin)
+        self.admin.ok("POST", f"/api/teams/{self.t}/children", {"names": "Ida Nielsen, Agnes Holm, Matilde Berg"})
+        self.kids = {c["name"]: c["id"] for c in self.admin.ok("GET", f"/api/teams/{self.t}/week/{PAST}")["children"]}
+        self.driver, self.did = new_user(self.admin, self.t)
+        self.other, self.oid = new_user(self.admin, self.t)
+        self.parent, self.pid = new_user(self.admin, self.t)
+        self.parent.ok("POST", f"/api/teams/{self.t}/mychildren", {"child_ids": [self.kids["Ida Nielsen"]]})
+
+    def car(self, who, week=PAST, seats=3, day=0, dr="aflever"):
+        vid = who.ok("POST", "/api/vehicles", {"name": "Bil", "capacity": 8})["id"]
+        return who.ok("POST", f"/api/teams/{self.t}/cars", {"week": week, "day": day, "dir": dr, "vehicle_id": vid, "seats": seats})["id"]
+
+    def put(self, who, car, *names):
+        for n in names:
+            who.ok("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": self.kids[n]})
+
+    def week(self, c, w=PAST):
+        return c.ok("GET", f"/api/teams/{self.t}/week/{w}")
+
+    def status(self, c, car, name, st):
+        return c.call("POST", f"/api/teams/{self.t}/cars/{car}/riders/{self.kids[name]}/status", {"status": st})[0]
+
+    def test_status_flow_and_permissions(self):
+        car = self.car(self.driver)
+        self.put(self.driver, car, "Ida Nielsen", "Agnes Holm")
+        self.assertEqual(self.week(self.driver)["cars"][0]["state"], "attention")  # dato passeret, ingen status
+        self.assertEqual(self.status(self.other, car, "Ida Nielsen", "picked"), 403)  # ikke chaufføren
+        self.assertEqual(self.status(Client(), car, "Ida Nielsen", "picked"), 401)
+        self.assertEqual(self.status(self.driver, car, "Ida Nielsen", "teleporteret"), 400)
+        self.assertEqual(self.status(self.driver, car, "Matilde Berg", "picked"), 404)  # ikke i bilen
+        self.assertEqual(self.status(self.driver, car, "Ida Nielsen", "picked"), 200)
+        self.assertEqual(self.status(self.admin, car, "Agnes Holm", "noshow"), 200)  # administrator må rette
+        self.assertEqual(self.week(self.driver)["cars"][0]["state"], "attention")  # Ida mangler stadig at blive afleveret
+        self.assertEqual(self.status(self.driver, car, "Ida Nielsen", "delivered"), 200)
+        w = self.week(self.driver)["cars"][0]
+        self.assertEqual(w["state"], "done")
+        self.assertEqual(w["status"][str(self.kids["Ida Nielsen"])], "delivered")
+        self.assertEqual(self.status(self.driver, car, "Ida Nielsen", ""), 200)  # fejlregistrering kan nulstilles
+        self.assertEqual(self.week(self.driver)["cars"][0]["state"], "attention")
+
+    def test_status_cannot_be_set_in_the_future_and_is_isolated(self):
+        car = self.car(self.driver, FUTURE)
+        self.put(self.driver, car, "Ida Nielsen")
+        self.assertEqual(self.status(self.driver, car, "Ida Nielsen", "picked"), 400)
+        self.assertEqual(self.week(self.driver, FUTURE)["cars"][0]["state"], "planned")
+        outsider, _ = new_user(self.admin, new_team(self.admin))
+        self.assertEqual(outsider.code("POST", f"/api/teams/{self.t}/cars/{car}/riders/{self.kids['Ida Nielsen']}/status", {"status": "picked"}), 404)
+
+    def test_unresolved_trips_are_visible_to_the_right_people_only(self):
+        car = self.car(self.driver, RECENT)
+        self.put(self.driver, car, "Ida Nielsen")
+        att = lambda c: c.ok("GET", f"/api/teams/{self.t}/stats")["attention"]  # noqa: E731
+        self.assertEqual(len(att(self.admin)), 1)
+        self.assertEqual(att(self.admin)[0]["children"], ["Ida Nielsen"])
+        self.assertEqual(len(att(self.driver)), 1)  # chaufføren
+        self.assertEqual(len(att(self.parent)), 1)  # barnets forælder
+        self.assertEqual(att(self.other), [])  # uvedkommende medlem
+        self.assertEqual(self.status(self.driver, car, "Ida Nielsen", "delivered"), 200)
+        self.assertEqual(att(self.admin), [])
+
+    def test_noshow_notifies_parent_and_admins_without_phone_numbers(self):
+        car = self.car(self.driver)
+        self.put(self.driver, car, "Ida Nielsen")
+        with Recorder() as rec:
+            self.status(self.driver, car, "Ida Nielsen", "noshow")
+        got = {m[0] for m in rec.sent}
+        self.assertIn(parent_email(self.admin, self.pid), got)
+        self.assertIn(ADMIN_EMAIL, got)
+        self.assertNotIn(parent_email(self.admin, self.oid), got)
+        self.assertTrue(all("12 34 56 78" not in m[2] for m in rec.sent))
+
+    def test_cancelled_car_moves_children_and_notifies_parents(self):
+        a, b = self.car(self.driver, FUTURE, 3), self.car(self.other, FUTURE, 3)
+        self.put(self.driver, a, "Ida Nielsen", "Agnes Holm")
+        with Recorder() as rec:
+            res = self.driver.ok("DELETE", f"/api/teams/{self.t}/cars/{a}")
+        self.assertEqual((res["moved"], res["missing"]), (2, 0))
+        w = self.week(self.admin, FUTURE)
+        self.assertEqual([c["id"] for c in w["cars"]], [b])
+        self.assertEqual(sorted(w["cars"][0]["riders"]), sorted([self.kids["Ida Nielsen"], self.kids["Agnes Holm"]]))
+        mails = rec.to(parent_email(self.admin, self.pid))
+        self.assertEqual(len(mails), 1)
+        self.assertIn("flyttet til", mails[0][2])
+        self.assertEqual(rec.to(ADMIN_EMAIL), [])  # ingen mangler, så ingen alarm til administrator
+
+    def test_cancelled_car_without_alternative_alerts_admin(self):
+        a = self.car(self.driver, FUTURE, 3)
+        self.put(self.driver, a, "Ida Nielsen")
+        with Recorder() as rec:
+            res = self.driver.ok("DELETE", f"/api/teams/{self.t}/cars/{a}")
+        self.assertEqual((res["moved"], res["missing"]), (0, 1))
+        self.assertIn("mangler nu plads", rec.to(parent_email(self.admin, self.pid))[0][2])
+        self.assertIn("mangler plads efter aflysning", rec.to(ADMIN_EMAIL)[0][2])
+
+    def test_full_alternative_car_is_never_overfilled_on_cancel(self):
+        a, b = self.car(self.driver, FUTURE, 3), self.car(self.other, FUTURE, 1)
+        self.put(self.driver, a, "Ida Nielsen", "Agnes Holm")
+        res = self.driver.ok("DELETE", f"/api/teams/{self.t}/cars/{a}")
+        self.assertEqual((res["moved"], res["missing"]), (1, 1))
+        self.assertEqual(len(self.week(self.admin, FUTURE)["cars"][0]["riders"]), 1)
+        self.assertEqual(self.week(self.admin, FUTURE)["cars"][0]["id"], b)
+
+    def test_deactivating_driver_cancels_future_but_keeps_past(self):
+        past, fut, other = self.car(self.driver, PAST), self.car(self.driver, FUTURE), self.car(self.other, FUTURE, 3)
+        self.put(self.driver, fut, "Ida Nielsen")
+        self.admin.ok("POST", f"/api/admin/users/{self.did}", {"active": False})
+        self.assertEqual([c["id"] for c in self.week(self.admin, FUTURE)["cars"]], [other])
+        self.assertEqual([c["id"] for c in self.week(self.admin, PAST)["cars"]], [past])  # historik bevares
+        self.assertEqual(self.week(self.admin, FUTURE)["cars"][0]["riders"], [self.kids["Ida Nielsen"]])
+
+    def test_member_removed_and_vehicle_deleted_cancel_future_cars(self):
+        vid = self.driver.ok("POST", "/api/vehicles", {"name": "Min bil", "capacity": 4})["id"]
+        self.driver.ok("POST", f"/api/teams/{self.t}/cars", {"week": FUTURE, "day": 1, "dir": "hent", "vehicle_id": vid, "seats": 2})
+        self.put(self.driver, self.week(self.admin, FUTURE)["cars"][0]["id"], "Matilde Berg")
+        with Recorder() as rec:
+            self.driver.ok("DELETE", f"/api/vehicles/{vid}")
+        self.assertEqual(self.week(self.admin, FUTURE)["cars"], [])
+        self.assertIn(ADMIN_EMAIL, [m[0] for m in rec.sent])  # barnet mister sin plads: administrator får besked
+        car = self.car(self.other, FUTURE, 2)
+        self.put(self.other, car, "Agnes Holm")
+        self.admin.ok("DELETE", f"/api/teams/{self.t}/members/{self.oid}")
+        self.assertEqual(self.week(self.admin, FUTURE)["cars"], [])
+
+    def test_child_deleted_while_in_rides_leaves_consistent_plan(self):
+        car = self.car(self.driver, FUTURE)
+        self.put(self.driver, car, "Ida Nielsen", "Agnes Holm")
+        self.admin.ok("DELETE", f"/api/teams/{self.t}/children/{self.kids['Ida Nielsen']}")
+        w = self.week(self.admin, FUTURE)
+        self.assertEqual(w["cars"][0]["riders"], [self.kids["Agnes Holm"]])
+        self.assertNotIn(self.kids["Ida Nielsen"], [n["child_id"] for n in w["needs"]])
+
+    def test_audit_log_is_admin_only_and_has_no_phone_numbers(self):
+        car = self.car(self.driver, FUTURE)
+        self.put(self.driver, car, "Ida Nielsen")
+        self.driver.ok("DELETE", f"/api/teams/{self.t}/cars/{car}")
+        log = self.admin.ok("GET", f"/api/teams/{self.t}/log")["log"]
+        self.assertEqual({e["action"] for e in log} >= {"bil_oprettet", "barn_i_bil", "bil_aflyst"}, True)
+        self.assertNotIn("12 34 56 78", json.dumps(log))
+        self.assertEqual(self.driver.code("GET", f"/api/teams/{self.t}/log"), 403)
+        outsider, _ = new_user(self.admin, new_team(self.admin))
+        self.assertEqual(outsider.code("GET", f"/api/teams/{self.t}/log"), 404)
+
+    def test_fairness_breaks_ties_but_never_overrides_capacity(self):
+        # driver har allerede kørt tre børn tirsdag; mandag skal et barn uden egen bil til den, der har kørt mindst
+        busy = self.car(self.driver, FUTURE, 3, day=1)
+        self.put(self.driver, busy, "Ida Nielsen", "Agnes Holm", "Matilde Berg")
+        a, b = self.car(self.driver, FUTURE, 2), self.car(self.other, FUTURE, 2)
+        self.admin.ok("POST", f"/api/teams/{self.t}/allocate", {"week": FUTURE, "day": 0, "dir": "aflever"})
+        by = {c["id"]: c["riders"] for c in self.week(self.admin, FUTURE)["cars"] if c["day"] == 0}
+        self.assertGreaterEqual(len(by[b]), len(by[a]))  # den med mindst belastning får mindst lige så mange
+        self.assertTrue(all(len(v) <= 2 for v in by.values()))
+
+
+class AllocationInvariantTests(unittest.TestCase):
+    """Tilfældige scenarier: ingen bil overfyldes, ingen børn står to steder, og fordelingen kan gentages uden at flytte nogen."""
+
+    def test_random_scenarios(self):
+        import random
+        rnd = random.Random(7)
+        admin = admin_client()
+        for round_ in range(12):
+            server._hits.clear()
+            t = new_team(admin)
+            n_kids = rnd.randint(3, 12)
+            admin.ok("POST", f"/api/teams/{t}/children", {"names": ", ".join(f"Barn{round_} Nr{i}" for i in range(n_kids))})
+            kids = [c["id"] for c in admin.ok("GET", f"/api/teams/{t}/week/{PAST}")["children"]]
+            drivers = [new_user(admin, t)[0] for _ in range(rnd.randint(1, 4))]
+            for d in drivers:
+                vid = d.ok("POST", "/api/vehicles", {"name": "B", "capacity": 8})["id"]
+                d.ok("POST", f"/api/teams/{t}/cars", {"week": FUTURE, "day": 0, "dir": "aflever", "vehicle_id": vid, "seats": rnd.randint(1, 5)})
+            for k in rnd.sample(kids, rnd.randint(0, len(kids) // 2)):  # nogle sidder allerede i en bil
+                car = rnd.choice(admin.ok("GET", f"/api/teams/{t}/week/{FUTURE}")["cars"])
+                admin.call("POST", f"/api/teams/{t}/cars/{car['id']}/riders", {"child_id": k})
+            admin.ok("POST", f"/api/teams/{t}/allocate", {"week": FUTURE})
+            before = admin.ok("GET", f"/api/teams/{t}/week/{FUTURE}")["cars"]
+            seen = [r for c in before for r in c["riders"]]
+            self.assertEqual(len(seen), len(set(seen)), "barn i to biler")
+            self.assertTrue(all(len(c["riders"]) <= c["seats"] for c in before), "bil overfyldt")
+            admin.ok("POST", f"/api/teams/{t}/allocate", {"week": FUTURE})
+            self.assertEqual(before, admin.ok("GET", f"/api/teams/{t}/week/{FUTURE}")["cars"], "anden kørsel ændrede planen")
+
+
+class ArchiveAndRetentionTests(unittest.TestCase):
+    def setUp(self):
+        server._hits.clear()
+
+    def test_archive_hides_activity_and_restore_brings_it_back(self):
+        admin = admin_client()
+        t = new_team(admin)
+        p, _ = new_user(admin, t)
+        self.assertEqual(p.code("GET", f"/api/teams/{t}/week/{PAST}"), 200)
+        admin.ok("POST", f"/api/admin/teams/{t}/archive", {"archived": True})
+        self.assertEqual(p.code("GET", f"/api/teams/{t}/week/{PAST}"), 404)
+        self.assertNotIn(t, [x["id"] for x in p.ok("GET", "/api/me")["teams"]])
+        self.assertEqual(admin.code("GET", f"/api/teams/{t}/week/{PAST}"), 404)  # også administratoren skal først gendanne
+        row = next(x for x in admin.ok("GET", "/api/admin/overview")["teams"] if x["id"] == t)
+        self.assertEqual(row["archived_at"], server.today().isoformat())
+        self.assertEqual(p.code("POST", f"/api/admin/teams/{t}/archive", {"archived": False}), 403)  # kun systemadministrator
+        admin.ok("POST", f"/api/admin/teams/{t}/archive", {"archived": False})
+        self.assertEqual(p.code("GET", f"/api/teams/{t}/week/{PAST}"), 200)
+
+    def test_ended_activity_is_flagged(self):
+        admin = admin_client()
+        t = admin.ok("POST", "/api/admin/teams", {"name": "Gammel", "weeks": [{"from": "2026-W01", "to": "2026-W02"}]})["id"]
+        row = next(x for x in admin.ok("GET", "/api/admin/overview")["teams"] if x["id"] == t)
+        self.assertTrue(row["ended"])
+
+    def test_retention_purges_only_expired_archived_activities(self):
+        admin = admin_client()
+        old, recent, live = new_team(admin), new_team(admin), new_team(admin)
+        admin.ok("POST", f"/api/teams/{old}/children", {"names": "Ida Nielsen"})
+        for t in (old, recent):
+            admin.ok("POST", f"/api/admin/teams/{t}/archive", {"archived": True})
+        with closing(server.db()) as c, c:
+            c.execute("UPDATE teams SET archived_at=? WHERE id=?", ((server.today() - server.dt.timedelta(days=400)).isoformat(), old))
+        orig, server.RETENTION_DAYS = server.RETENTION_DAYS, 365
+        try:
+            self.assertEqual(server.purge_expired(), 1)
+            server.RETENTION_DAYS = 0  # 0 = slet aldrig automatisk
+            with closing(server.db()) as c, c:
+                c.execute("UPDATE teams SET archived_at='2000-01-01' WHERE id=?", (recent,))
+            self.assertEqual(server.purge_expired(), 0)
+        finally:
+            server.RETENTION_DAYS = orig
+        with closing(server.db()) as c:
+            ids = {r[0] for r in c.execute("SELECT id FROM teams")}
+            kids = c.execute("SELECT COUNT(*) FROM children WHERE team_id=?", (old,)).fetchone()[0]
+        self.assertNotIn(old, ids)
+        self.assertEqual(kids, 0)  # børnene er slettet sammen med aktiviteten
+        self.assertTrue({recent, live} <= ids)
+
+
+class BackupTests(unittest.TestCase):
+    def test_backup_is_verified_copied_and_restorable_on_clean_install(self):
+        admin = admin_client()
+        t = new_team(admin, "Backuptest")
+        admin.ok("POST", f"/api/teams/{t}/children", {"names": "Ida Nielsen"})
+        copy_dir = Path(TMP) / "ekstern"
+        orig = server.BACKUP_COPY_DIR
+        server.BACKUP_COPY_DIR = copy_dir
+        try:
+            path = server.make_backup()
+        finally:
+            server.BACKUP_COPY_DIR = orig
+        self.assertTrue((copy_dir / path.name).exists())  # kopi på anden placering
+        self.assertEqual(server.check_db_file(path)[0], True)
+        # gendannelse på en ren installation: ny datamappe, kopiér backup, åbn og find data
+        clean = Path(tempfile.mkdtemp(prefix="samkorsel-restore-"))
+        try:
+            shutil.copy2(copy_dir / path.name, clean / "samkorsel.db")
+            with closing(__import__("sqlite3").connect(clean / "samkorsel.db")) as c:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM teams WHERE name='Backuptest'").fetchone()[0], 1)
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM children ch JOIN teams t ON t.id=ch.team_id "
+                                           "WHERE t.name='Backuptest' AND ch.name='Ida Nielsen'").fetchone()[0], 1)
+        finally:
+            shutil.rmtree(clean, ignore_errors=True)
+
+    def test_corrupt_backup_is_detected_and_status_is_reported(self):
+        bad = Path(TMP) / "ødelagt.db"
+        bad.write_bytes(b"SQLite format 3\x00" + b"\x00" * 100 + b"garbage" * 500)
+        self.assertFalse(server.check_db_file(bad)[0])
+        server.set_state("backup_last", server.now())
+        server.set_state("backup_ok", 1)
+        server.set_state("backup_error", "")
+        b = admin_client().ok("GET", "/api/admin/overview")["backup"]
+        self.assertTrue(b["ok"])
+        self.assertFalse(b["stale"])
+        server.set_state("backup_ok", 0)
+        server.set_state("backup_error", "diskfejl")
+        b = admin_client().ok("GET", "/api/admin/overview")["backup"]
+        self.assertEqual((b["ok"], b["error"]), (False, "diskfejl"))
+
+    def test_only_admins_see_backup_status(self):
+        admin = admin_client()
+        p, _ = new_user(admin, new_team(admin))
+        self.assertEqual(p.code("GET", "/api/admin/overview"), 403)
+
+
+class AccountSafetyTests(unittest.TestCase):
+    def setUp(self):
+        server._hits.clear()
+
+    def test_invitation_cannot_be_reused_or_used_after_expiry(self):
+        admin = admin_client()
+        t = new_team(admin)
+        info = admin.ok("POST", "/api/admin/invite", {"email": "engang@example.com", "name": "En Gang", "team_id": t})
+        token = info["link"].split("#invite=")[1]
+        c = Client()
+        c.ok("POST", "/api/accept", {"token": token, "password": "test-password-1", "name": "En Gang", "phone": "12345678"})
+        self.assertIn(Client().code("POST", "/api/accept", {"token": token, "password": "test-password-2", "name": "X", "phone": "12345678"}), (400, 404))
+        info2 = admin.ok("POST", "/api/admin/invite", {"email": "udloebet@example.com", "name": "Ud Løbet", "team_id": t})
+        token2 = info2["link"].split("#invite=")[1]
+        with closing(server.db()) as conn, conn:
+            conn.execute("UPDATE tokens SET expires_at=1 WHERE user_id=?", (info2["user_id"],))
+        self.assertIn(Client().code("POST", "/api/accept", {"token": token2, "password": "test-password-1", "name": "X", "phone": "12345678"}), (400, 404))
+
+    def test_manifest_is_served_without_weakening_csp(self):
+        with urllib.request.urlopen(BASE + "/manifest.webmanifest") as r:  # noqa: S310
+            self.assertIn("manifest+json", r.headers["Content-Type"])
+            self.assertEqual(json.loads(r.read())["short_name"], "Samkørsel")
+            self.assertNotIn("unsafe", r.headers["Content-Security-Policy"])

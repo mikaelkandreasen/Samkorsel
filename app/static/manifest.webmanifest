@@ -1,0 +1,12 @@
+{
+  "name": "Samkørsel",
+  "short_name": "Samkørsel",
+  "description": "Ugeplan for samkørsel til fritidsaktiviteter",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "lang": "da",
+  "background_color": "#F7F6F2",
+  "theme_color": "#0B1F3A",
+  "icons": [{"src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}]
+}

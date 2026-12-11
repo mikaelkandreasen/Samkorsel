@@ -184,3 +184,15 @@ input[type=time]{min-width:7rem}
 .foot{color:var(--muted)}
 header .appname{font-family:var(--serif);font-size:1.15rem;color:var(--gold);margin:0 .6rem 0 -.3rem;letter-spacing:.02em}
 .authcard{text-align:left}
+
+/* v1.5.0: kørselsstatus, advarsler, overblik */
+.alert{background:var(--warn-soft);color:var(--warn);border:1px solid var(--warn);border-radius:4px;padding:.6rem .8rem;margin-bottom:1rem}
+.alert .hint,.alert li{color:var(--text)}
+.rmark{font-size:.75rem;color:var(--muted);margin-left:.3rem}
+.chip.warn .rmark{color:var(--warn)}
+.rstat{display:grid;gap:.4rem;margin:.3rem 0}
+.rrow{display:flex;flex-wrap:wrap;gap:.3rem .6rem;align-items:center;justify-content:space-between}
+.rbtns{display:flex;flex-wrap:wrap;gap:.25rem}
+.car-head .pill{font-size:.7rem}
+.tiles{display:flex;flex-wrap:wrap;gap:.5rem;margin:.3rem 0 .8rem}
+.tiles .stat{min-width:5.5rem;flex:1 1 5.5rem}

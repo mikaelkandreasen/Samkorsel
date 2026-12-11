@@ -135,3 +135,15 @@ dem, skal der vælges uger. Test: `ActivityTests` (ældre aktivitet uden uger).
 **Misbrug og belastning?** Login og kodeord har rate limit (se SECURITY.md). Skrivende kald tager skrivelåsen, så biler ikke kan overfyldes.
 
 **Stadig åbent:** ingen browsertest i CI (kun manuelt), ingen kalender-eksport eller påmindelser, ingen selvbetjent sletning af egen konto.
+
+## D. Review og v1.5.0
+
+Et eksternt teknisk review (december 2026) pegede på, at appen løste "hvem kører med hvem?", men ikke "kom barnet sikkert frem?". 1.5.0 prioriterer derfor:
+
+1. **Børns sikkerhed:** status pr. barn og uafklarede ture (`ClosedLoopTests`). Systemet antager aldrig, at et barn er afleveret, fordi kørslen er planlagt. Status kan ikke sættes for fremtiden og kan rettes af en administrator.
+2. **Ændringshåndtering:** aflysning omfordeler automatisk og underretter. Den eksisterende fordelingsalgoritme genbruges, så ingen bil overfyldes (`AllocationInvariantTests`).
+3. **Persondata:** arkivering og automatisk sletning (`ArchiveAndRetentionTests`), og mails uden telefonnumre.
+4. **Drift:** backup verificeres, kopieres væk fra volumen og varsles (`BackupTests`). Compose er hærdet; det kan ikke testes uden Docker og er derfor kun dokumenteret.
+5. **Bevidst udskudt** (se `PLAN_V2.md`): kalender, push, påmindelser, adresser, autostole og økonomi. De kræver baggrundsopgaver eller nye persondata og bør bygges et ad gangen.
+
+**Mail i baggrunden:** mails køes under forespørgslen og sendes først efter commit, så en langsom mailserver ikke holder databasens skrivelås. Uden SMTP sendes ingen mails, men ændringen virker.

@@ -4,12 +4,14 @@
 Kun Python-standardbibliotek + SQLite. Se README.md for opsætning.
 """
 import base64
+import datetime as dt
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import smtplib
 import sqlite3
@@ -53,6 +55,11 @@ SMTP_USER = env("SMTP_USER")
 SMTP_PASSWORD = env("SMTP_PASSWORD")
 SMTP_FROM = env("SMTP_FROM", SMTP_USER or "samkorsel@localhost")
 BACKUP_KEEP = int(env("BACKUP_KEEP", "14"))
+# Valgfri anden placering til backup (fx en monteret NAS-mappe), så backup ikke kun ligger i samme volumen som databasen
+BACKUP_COPY_DIR = Path(env("BACKUP_COPY_DIR")) if env("BACKUP_COPY_DIR") else None
+# Dage efter arkivering, hvor en aktivitet og dens persondata slettes automatisk (0 = aldrig automatisk)
+RETENTION_DAYS = int(env("RETENTION_DAYS", "365"))
+AUDIT_KEEP_DAYS = int(env("AUDIT_KEEP_DAYS", "365"))
 MAIL_ENABLED = bool(SMTP_HOST and (SMTP_USER or SMTP_SECURITY == "none"))
 
 SESSION_SECONDS = 30 * 86400
@@ -65,6 +72,8 @@ WEEK_RE = re.compile(r"^\d{4}-W(0[1-9]|[1-4]\d|5[0-3])$")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
 DIRS = ("aflever", "hent")
+DAYNAMES = ["mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag"]
+STATUSES = ("", "picked", "delivered", "noshow")
 DEFAULT_DAYS = "0,1,2,3,4"
 
 SCHEMA = """
@@ -162,6 +171,17 @@ CREATE TABLE IF NOT EXISTS need_overrides (
     needed   INTEGER NOT NULL,
     PRIMARY KEY (child_id, week, day, dir)
 );
+-- Ændringslog pr. aktivitet (hvem gjorde hvad, uden telefonnumre)
+CREATE TABLE IF NOT EXISTS audit (
+    id      INTEGER PRIMARY KEY,
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    actor   TEXT NOT NULL,
+    action  TEXT NOT NULL,
+    detail  TEXT NOT NULL DEFAULT '',
+    at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_team ON audit(team_id, id);
+CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
@@ -194,6 +214,10 @@ def init_db():
             conn.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
         if "weeks" not in {r["name"] for r in conn.execute("PRAGMA table_info(teams)")}:
             conn.execute("ALTER TABLE teams ADD COLUMN weeks TEXT NOT NULL DEFAULT ''")
+        if "archived_at" not in {r["name"] for r in conn.execute("PRAGMA table_info(teams)")}:
+            conn.execute("ALTER TABLE teams ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''")
+        if "status" not in {r["name"] for r in conn.execute("PRAGMA table_info(riders)")}:
+            conn.execute("ALTER TABLE riders ADD COLUMN status TEXT NOT NULL DEFAULT ''")
         if not had_needs:  # opgradering: eksisterende børn får behov alle dage, begge retninger
             for c in conn.execute("SELECT id FROM children").fetchall():
                 add_default_needs(conn, c["id"])
@@ -206,6 +230,41 @@ def sha(s):
 
 def now():
     return int(time.time())
+
+
+def today():
+    return dt.date.today()
+
+
+def cur_week():
+    y, w, _ = today().isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def car_date(week, day):
+    """Kørslens kalenderdato (ISO-uge + ugedag), eller None hvis ugen ikke findes."""
+    try:
+        return dt.date.fromisocalendar(int(week[:4]), int(week[6:]), day + 1)
+    except ValueError:
+        return None
+
+
+def queue_mails(mails):
+    """Sender (modtager, emne, tekst) i baggrunden, efter at ændringen er gemt, så en langsom mailserver ikke holder databasen låst."""
+    mails = [m for m in mails if m[0]]
+    if not mails or not MAIL_ENABLED:
+        return
+
+    def run():
+        for to, subject, body in mails:
+            send_mail(to, subject, body)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def audit(ctx, tid, action, detail=""):
+    actor = (ctx.user["name"] or ctx.user["email"]) if ctx.user else ""
+    ctx.conn.execute("INSERT INTO audit(team_id,actor,action,detail,at) VALUES (?,?,?,?,?)",
+                     (int(tid), actor, action, str(detail)[:300], now()))
 
 
 # ---------- kodeord ----------
@@ -289,6 +348,7 @@ class Ctx:
     def __init__(self, handler, conn, body):
         self.h, self.conn, self.body, self.user = handler, conn, body, None
         self.cookies = []
+        self.mails = []
         hdr = handler.headers
         self.secure = COOKIE_SECURE or TRUST_CLOUDFLARE or (
             TRUST_PROXY and hdr.get("X-Forwarded-Proto", "").lower() == "https")
@@ -441,7 +501,7 @@ def me_payload(conn, u):
               "weeks": weeks_list(r["weeks"])}
              for r in conn.execute(
                  "SELECT t.id,t.name,t.days,t.weeks,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
-                 "WHERE m.user_id=? ORDER BY t.name COLLATE NOCASE", (u["id"],))]
+                 "WHERE m.user_id=? AND t.archived_at='' ORDER BY t.name COLLATE NOCASE", (u["id"],))]
     vehicles = [dict(r) for r in conn.execute(
         "SELECT id,name,capacity FROM vehicles WHERE user_id=? ORDER BY name COLLATE NOCASE", (u["id"],))]
     return {"user": {"id": u["id"], "email": u["email"], "name": u["name"], "phone": u["phone"],
@@ -473,6 +533,10 @@ def r_vehicle_save(ctx):
 
 
 def r_vehicle_delete(ctx, vid):
+    own = ctx.conn.execute("SELECT 1 FROM vehicles WHERE id=? AND user_id=?", (int(vid), ctx.user["id"])).fetchone()
+    if own:
+        ids = [r["id"] for r in ctx.conn.execute("SELECT id FROM cars WHERE vehicle_id=? AND week>=?", (int(vid), cur_week()))]
+        cancel_cars(ctx, ids, "bilen er slettet")
     ctx.conn.execute("DELETE FROM vehicles WHERE id=? AND user_id=?", (int(vid), ctx.user["id"]))
     return {"ok": True}
 
@@ -485,8 +549,8 @@ def team_row(ctx, tid):
 
 
 def role_in(ctx, tid):
-    r = ctx.conn.execute("SELECT role FROM memberships WHERE team_id=? AND user_id=?",
-                         (int(tid), ctx.user["id"])).fetchone()
+    r = ctx.conn.execute("SELECT m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
+                         "WHERE m.team_id=? AND m.user_id=? AND t.archived_at=''", (int(tid), ctx.user["id"])).fetchone()
     return r["role"] if r else None
 
 
@@ -689,6 +753,7 @@ def r_team_update(ctx, tid):
             raise ApiError(400, "Vælg mindst én uge, aktiviteten kører")
         ctx.conn.execute("UPDATE teams SET weeks=? WHERE id=?", (weeks, int(tid)))
     ctx.conn.execute("UPDATE teams SET name=?, days=? WHERE id=?", (name, days, int(tid)))
+    audit(ctx, tid, "indstillinger", f"navn «{name}», dage {days}" + (", uger ændret" if "weeks" in ctx.body else ""))
     return {"ok": True}
 
 
@@ -703,6 +768,7 @@ def r_member_role(ctx, tid, uid):
     if cur["role"] == "admin" and role != "admin" and last_team_admin(ctx.conn, tid):
         raise ApiError(400, "Aktiviteten skal have mindst én administrator")
     ctx.conn.execute("UPDATE memberships SET role=? WHERE team_id=? AND user_id=?", (role, int(tid), int(uid)))
+    audit(ctx, tid, "rolle", f"bruger {int(uid)} er nu {role}")
     return {"ok": True}
 
 
@@ -724,7 +790,11 @@ def r_member_remove(ctx, tid, uid):
     ctx.conn.execute("DELETE FROM memberships WHERE team_id=? AND user_id=?", (int(tid), uid))
     ctx.conn.execute("DELETE FROM user_children WHERE user_id=? AND child_id IN (SELECT id FROM children WHERE team_id=?)",
                      (uid, int(tid)))
+    ids = [r["id"] for r in ctx.conn.execute("SELECT id FROM cars WHERE team_id=? AND user_id=? AND week>=?",
+                                              (int(tid), uid, cur_week()))]
+    cancel_cars(ctx, ids, "chaufføren forlod aktiviteten")
     ctx.conn.execute("DELETE FROM cars WHERE team_id=? AND user_id=?", (int(tid), uid))
+    audit(ctx, tid, "medlem_fjernet", f"bruger {uid}")
     return {"ok": True}
 
 
@@ -741,12 +811,16 @@ def r_add_children(ctx, tid):
         cur = ctx.conn.execute("INSERT OR IGNORE INTO children(team_id,name) VALUES (?,?)", (int(tid), n))
         if cur.rowcount:  # nyt barn: behov for kørsel alle holdets dage som udgangspunkt
             add_default_needs(ctx.conn, cur.lastrowid)
+    audit(ctx, tid, "børn_tilføjet", ", ".join(names))
     return {"ok": True}
 
 
 def r_del_child(ctx, tid, cid):
     need_manage(ctx, tid)
+    ch = ctx.conn.execute("SELECT name FROM children WHERE id=? AND team_id=?", (int(cid), int(tid))).fetchone()
     ctx.conn.execute("DELETE FROM children WHERE id=? AND team_id=?", (int(cid), int(tid)))
+    if ch:
+        audit(ctx, tid, "barn_fjernet", ch["name"])
     return {"ok": True}
 
 
@@ -782,9 +856,13 @@ def r_week(ctx, tid, week):
                           "WHERE c.team_id=? AND c.week=? ORDER BY c.id", (team["id"], week)):
         cars.append({"id": c["id"], "day": c["day"], "dir": c["dir"], "user_id": c["user_id"],
                      "driver": c["driver"] or "?", "phone": c["phone"], "vehicle_id": c["vehicle_id"], "vehicle": c["vehicle"],
-                     "capacity": c["capacity"], "seats": c["seats"], "note": c["note"],
-                     "riders": [r["child_id"] for r in conn.execute(
-                         "SELECT child_id FROM riders WHERE car_id=? ORDER BY rowid", (c["id"],))]})
+                     "capacity": c["capacity"], "seats": c["seats"], "note": c["note"]})
+        rr = conn.execute("SELECT child_id,status FROM riders WHERE car_id=? ORDER BY rowid", (c["id"],)).fetchall()
+        cars[-1]["riders"] = [r["child_id"] for r in rr]
+        cars[-1]["status"] = {str(r["child_id"]): r["status"] for r in rr if r["status"]}
+        d = car_date(week, c["day"])
+        cars[-1]["date"] = d.isoformat() if d else ""
+        cars[-1]["state"] = trip_state(d, [r["status"] for r in rr])
     members = [{"id": r["id"], "name": r["name"] or r["email"].split("@")[0], "role": r["role"],
                 "phone": r["phone"], "invited": r["pw_hash"] is None, "email": r["email"] if role == "admin" else None}
                for r in conn.execute(
@@ -795,7 +873,8 @@ def r_week(ctx, tid, week):
     for r in conn.execute("SELECT n.child_id,n.day,n.dir FROM child_needs n JOIN children c ON c.id=n.child_id "
                           "WHERE c.team_id=? ORDER BY n.day,n.dir", (team["id"],)):
         standing.setdefault(r["child_id"], []).append({"day": r["day"], "dir": r["dir"]})
-    return {"team": {"id": team["id"], "name": team["name"], "days": days_list(team["days"]), "role": role,
+    return {"today": today().isoformat(),
+            "team": {"id": team["id"], "name": team["name"], "days": days_list(team["days"]), "role": role,
                      "weeks": weeks_list(team["weeks"]), "active": week_active(team["weeks"], week)},
             "children": children, "cars": cars, "members": members, "needs": needs, "standing": standing,
             "times": team_times(conn, team, week),
@@ -938,6 +1017,56 @@ def r_week_need(ctx, tid):
     return {"ok": True}
 
 
+def team_maps(conn, team_id):
+    """Barnenavne og forældre (til fordeling)."""
+    names = {r["id"]: r["name"] for r in conn.execute("SELECT id,name FROM children WHERE team_id=?", (team_id,))}
+    parents = {}
+    for r in conn.execute("SELECT uc.child_id,uc.user_id FROM user_children uc JOIN children c ON c.id=uc.child_id "
+                          "WHERE c.team_id=?", (team_id,)):
+        parents.setdefault(r["child_id"], set()).add(r["user_id"])
+    return names, parents
+
+
+def cancel_cars(ctx, car_ids, reason):
+    """Fjerner biler, forsøger at flytte børnene til andre biler samme dag/retning, og underretter berørte forældre og administratorer.
+    Mails køes og sendes først efter commit. Returnerer {"moved": n, "missing": n}."""
+    conn, moved, missing, notes = ctx.conn, 0, 0, {}
+    for car_id in car_ids:
+        car = conn.execute("SELECT c.*, u.name AS dname, u.email AS demail, t.name AS tname FROM cars c "
+                           "JOIN users u ON u.id=c.user_id JOIN teams t ON t.id=c.team_id WHERE c.id=?", (car_id,)).fetchone()
+        if not car:
+            continue
+        kids = [r["child_id"] for r in conn.execute("SELECT child_id FROM riders WHERE car_id=? ORDER BY rowid", (car_id,))]
+        conn.execute("DELETE FROM cars WHERE id=?", (car_id,))
+        team = conn.execute("SELECT * FROM teams WHERE id=?", (car["team_id"],)).fetchone()
+        names, parents = team_maps(conn, team["id"])
+        if kids:
+            allocate_slot(conn, team, car["week"], car["day"], car["dir"], kids, names, parents)
+        slot = f"{DAYNAMES[car['day']]} {'aflevering' if car['dir'] == 'aflever' else 'hentning'}, uge {int(car['week'][6:])}"
+        driver = car["dname"] or car["demail"]
+        for k in kids:
+            now_in = conn.execute("SELECT u.name AS n FROM riders r JOIN cars c ON c.id=r.car_id JOIN users u ON u.id=c.user_id "
+                                  "WHERE r.child_id=? AND c.team_id=? AND c.week=? AND c.day=? AND c.dir=?",
+                                  (k, team["id"], car["week"], car["day"], car["dir"])).fetchone()
+            moved, missing = moved + bool(now_in), missing + (not now_in)
+            line = (f"{names[k]} er flyttet til {now_in['n']}s bil." if now_in else f"{names[k]} mangler nu plads.")
+            for pid in parents.get(k, ()):
+                notes.setdefault(pid, []).append(f"{slot} i {car['tname']}: {driver} har aflyst. {line}")
+            if not now_in:
+                notes.setdefault("admin", []).append(f"{slot} i {car['tname']}: {names[k]} mangler plads efter aflysning ({driver}).")
+        audit(ctx, team["id"], "bil_aflyst", f"{driver}: {slot}; {len(kids)} børn; {reason}")
+    for who, lines in notes.items():
+        if who == "admin":
+            rows = conn.execute("SELECT u.email FROM memberships m JOIN users u ON u.id=m.user_id "
+                                "WHERE m.team_id=? AND m.role='admin' AND u.active=1", (team["id"],)).fetchall()
+        else:
+            rows = conn.execute("SELECT email FROM users WHERE id=? AND active=1", (who,)).fetchall()
+        for r in rows:
+            ctx.mails.append((r["email"], "Samkørsel: ændring i kørsel", "Hej\n\n" + "\n".join(lines) +
+                              f"\n\nSe planen: {BASE_URL}/\n"))
+    return {"moved": moved, "missing": missing}
+
+
 def allocate_slot(conn, team, week, day, dr, needing, names, parents):
     """Placér børn med behov, der endnu ikke sidder i en bil. Flytter aldrig børn, der allerede er placeret."""
     cars = []
@@ -948,6 +1077,11 @@ def allocate_slot(conn, team, week, day, dr, needing, names, parents):
     riding = {r["child_id"] for r in conn.execute(
         "SELECT r.child_id FROM riders r JOIN cars c ON c.id=r.car_id "
         "WHERE c.team_id=? AND c.week=? AND c.day=? AND c.dir=?", (team["id"], week, day, dr))}
+    # Retfærdighed: hvem har kørt flest børn indtil nu (bruges kun som tiebreaker, aldrig til at overtrumfe plads og søskende)
+    load = {r["user_id"]: r["n"] for r in conn.execute(
+        "SELECT c.user_id, COUNT(*) AS n FROM riders r JOIN cars c ON c.id=r.car_id WHERE c.team_id=? GROUP BY c.user_id", (team["id"],))}
+    for c in cars:
+        c["load"] = load.get(c["user"], 0)
     todo = sorted((c for c in needing if c not in riding), key=lambda c: (names[c].lower(), c))
     placed = 0
 
@@ -971,14 +1105,14 @@ def allocate_slot(conn, team, week, day, dr, needing, names, parents):
     for g in groups:
         fits = [c for c in cars if c["free"] >= len(g)]
         if fits:
-            car = min(fits, key=lambda c: (c["free"], c["id"]))
+            car = min(fits, key=lambda c: (c["free"], c["load"], c["id"]))
             for cid in g:
                 put(cid, car)
         else:
             for cid in g:
                 open_cars = [c for c in cars if c["free"] > 0]
                 if open_cars:
-                    put(cid, max(open_cars, key=lambda c: (c["free"], -c["id"])))
+                    put(cid, max(open_cars, key=lambda c: (c["free"], -c["load"], -c["id"])))
     return placed, len(todo) - placed
 
 
@@ -994,11 +1128,7 @@ def r_allocate(ctx, tid):
     if dr is not None and dr not in DIRS:
         raise ApiError(400, "Ugyldig retning")
     conn = ctx.conn
-    names = {r["id"]: r["name"] for r in conn.execute("SELECT id,name FROM children WHERE team_id=?", (team["id"],))}
-    parents = {}
-    for r in conn.execute("SELECT uc.child_id,uc.user_id FROM user_children uc JOIN children c ON c.id=uc.child_id "
-                          "WHERE c.team_id=?", (team["id"],)):
-        parents.setdefault(r["child_id"], set()).add(r["user_id"])
+    names, parents = team_maps(conn, team["id"])
     needs = effective_needs(conn, team, week)
     placed = missing = 0
     for d, r in sorted({(n[1], n[2]) for n in needs}):
@@ -1006,6 +1136,8 @@ def r_allocate(ctx, tid):
             continue
         p, m = allocate_slot(conn, team, week, d, r, [n[0] for n in needs if n[1] == d and n[2] == r], names, parents)
         placed, missing = placed + p, missing + m
+    if placed:
+        audit(ctx, team["id"], "fordelt", f"uge {week}: {placed} børn placeret automatisk")
     return {"placed": placed, "missing": missing}
 
 
@@ -1040,6 +1172,7 @@ def r_upsert_car(ctx, tid):
         return {"id": ex["id"]}
     cur = ctx.conn.execute("INSERT INTO cars(team_id,week,day,dir,user_id,vehicle_id,seats,note) VALUES (?,?,?,?,?,?,?,?)",
                            (team["id"], week, day, b["dir"], ctx.user["id"], veh["id"], seats, note))
+    audit(ctx, team["id"], "bil_oprettet", f"{ctx.user['name'] or ctx.user['email']}: {DAYNAMES[day]} {b['dir']}, uge {int(week[6:])}")
     return {"id": cur.lastrowid}
 
 
@@ -1076,8 +1209,8 @@ def r_del_car(ctx, tid, car_id):
     car = car_in_team(ctx, tid, car_id)
     if car["user_id"] != ctx.user["id"] and role != "admin":
         raise ApiError(403, "Kun chaufføren eller aktivitetens administrator kan fjerne bilen")
-    ctx.conn.execute("DELETE FROM cars WHERE id=?", (car["id"],))
-    return {"ok": True}
+    res = cancel_cars(ctx, [car["id"]], "fjernet af " + ("chaufføren" if car["user_id"] == ctx.user["id"] else "administrator"))
+    return {"ok": True, **res}
 
 
 def r_add_rider(ctx, tid, car_id):
@@ -1096,6 +1229,7 @@ def r_add_rider(ctx, tid, car_id):
             "(SELECT id FROM cars WHERE team_id=? AND week=? AND day=? AND dir=?)",
             (cid, car["team_id"], car["week"], car["day"], car["dir"]))
         ctx.conn.execute("INSERT INTO riders(car_id,child_id) VALUES (?,?)", (car["id"], cid))
+        audit(ctx, car["team_id"], "barn_i_bil", f"{child['name']}: {DAYNAMES[car['day']]} {car['dir']}, uge {int(car['week'][6:])}")
     return {"ok": True}
 
 
@@ -1103,11 +1237,64 @@ def r_del_rider(ctx, tid, car_id, child_id):
     need_member(ctx, tid)
     car = car_in_team(ctx, tid, car_id)
     ctx.conn.execute("DELETE FROM riders WHERE car_id=? AND child_id=?", (car["id"], int(child_id)))
+    audit(ctx, car["team_id"], "barn_ud_af_bil", f"barn {int(child_id)}: {DAYNAMES[car['day']]} {car['dir']}, uge {int(car['week'][6:])}")
     return {"ok": True}
 
 
+STATUS_TEXT = {"": "nulstillet", "picked": "hentet", "delivered": "afleveret", "noshow": "mødte ikke op"}
+
+
+def r_rider_status(ctx, tid, car_id, child_id):
+    """Lukket kørselsflow: chaufføren (eller aktivitetens administrator) registrerer hentet / afleveret / mødte ikke op."""
+    _, role = need_member(ctx, tid)
+    car = car_in_team(ctx, tid, car_id)
+    if car["user_id"] != ctx.user["id"] and role != "admin":
+        raise ApiError(403, "Kun chaufføren eller aktivitetens administrator kan registrere status")
+    status = ctx.body.get("status", "")
+    if status not in STATUSES:
+        raise ApiError(400, "Ugyldig status")
+    d = car_date(car["week"], car["day"])
+    if d and d > today():
+        raise ApiError(400, "Kørslen ligger i fremtiden")
+    r = ctx.conn.execute("SELECT r.child_id, c.name FROM riders r JOIN children c ON c.id=r.child_id "
+                         "WHERE r.car_id=? AND r.child_id=?", (car["id"], int(child_id))).fetchone()
+    if not r:
+        raise ApiError(404, "Barnet er ikke i bilen")
+    ctx.conn.execute("UPDATE riders SET status=? WHERE car_id=? AND child_id=?", (status, car["id"], r["child_id"]))
+    audit(ctx, car["team_id"], "status", f"{r['name']}: {STATUS_TEXT[status]} ({DAYNAMES[car['day']]} {car['dir']}, uge {int(car['week'][6:])})")
+    if status == "noshow":  # udeblevet barn: giv forældre og administratorer besked med det samme
+        names, parents = team_maps(ctx.conn, car["team_id"])
+        tname = ctx.conn.execute("SELECT name FROM teams WHERE id=?", (car["team_id"],)).fetchone()["name"]
+        ids = set(parents.get(r["child_id"], ())) | {a["user_id"] for a in ctx.conn.execute(
+            "SELECT user_id FROM memberships WHERE team_id=? AND role='admin'", (car["team_id"],))}
+        rows = [u for i in ids for u in ctx.conn.execute("SELECT email FROM users WHERE id=? AND active=1", (i,))]
+        for row in rows:
+            ctx.mails.append((row["email"], "Samkørsel: barn mødte ikke op",
+                              f"{r['name']} mødte ikke op til {DAYNAMES[car['day']]} "
+                              f"{'aflevering' if car['dir'] == 'aflever' else 'hentning'} i {tname}.\n\nTjek planen: {BASE_URL}/\n"))
+    return {"ok": True}
+
+
+def trip_state(date, statuses):
+    """planned | underway | done | attention (dato passeret uden at alle børn er afsluttet)."""
+    if not statuses:
+        return "none"
+    done = all(x in ("delivered", "noshow") for x in statuses)
+    if done:
+        return "done"
+    if date and date < today():
+        return "attention"
+    return "underway" if any(statuses) else "planned"
+
+
+def r_log(ctx, tid):
+    need_manage(ctx, tid)
+    return {"log": [dict(r) for r in ctx.conn.execute(
+        "SELECT actor,action,detail,at FROM audit WHERE team_id=? ORDER BY id DESC LIMIT 200", (int(tid),))]}
+
+
 def r_stats(ctx, tid):
-    team, _ = need_member(ctx, tid)
+    team, role = need_member(ctx, tid)
     drivers = [dict(r) for r in ctx.conn.execute("""
         SELECT COALESCE(NULLIF(u.name,''), u.email) AS name,
                COUNT(c.id) AS driven,
@@ -1118,7 +1305,24 @@ def r_stats(ctx, tid):
     kids = [dict(r) for r in ctx.conn.execute("""
         SELECT ch.name, (SELECT COUNT(*) FROM riders r WHERE r.child_id=ch.id) AS rode
         FROM children ch WHERE ch.team_id=? ORDER BY ch.name COLLATE NOCASE""", (team["id"],))]
-    return {"drivers": drivers, "children": kids}
+    # uafklarede ture: dato passeret, børn uden afsluttet status. Administratorer ser alle, andre kun egne børn og egne kørsler.
+    mine = {r["child_id"] for r in ctx.conn.execute("SELECT child_id FROM user_children WHERE user_id=?", (ctx.user["id"],))}
+    attention = []
+    for c in ctx.conn.execute("SELECT c.id,c.week,c.day,c.dir,c.user_id,COALESCE(NULLIF(u.name,''),u.email) AS driver FROM cars c "
+                              "JOIN users u ON u.id=c.user_id WHERE c.team_id=? AND c.week<=? ORDER BY c.week DESC,c.day DESC",
+                              (team["id"], cur_week())):
+        d = car_date(c["week"], c["day"])
+        if not d or d >= today():
+            continue
+        if d < today() - dt.timedelta(days=14):
+            break
+        open_kids = [(r["child_id"], r["name"]) for r in ctx.conn.execute(
+            "SELECT r.child_id,ch.name FROM riders r JOIN children ch ON ch.id=r.child_id WHERE r.car_id=? "
+            "AND r.status NOT IN ('delivered','noshow')", (c["id"],))]
+        if open_kids and (role == "admin" or c["user_id"] == ctx.user["id"] or any(k in mine for k, _ in open_kids)):
+            attention.append({"car_id": c["id"], "date": d.isoformat(), "day": c["day"], "dir": c["dir"], "driver": c["driver"],
+                              "children": [n for _, n in open_kids]})
+    return {"drivers": drivers, "children": kids, "attention": attention}
 
 
 # ---------- administration (global) ----------
@@ -1126,9 +1330,10 @@ def r_admin_overview(ctx):
     conn = ctx.conn
     teams = []
     for r in conn.execute(
-            "SELECT t.id,t.name,t.weeks,(SELECT COUNT(*) FROM memberships WHERE team_id=t.id) AS members,"
+            "SELECT t.id,t.name,t.weeks,t.archived_at,(SELECT COUNT(*) FROM memberships WHERE team_id=t.id) AS members,"
             "(SELECT COUNT(*) FROM children WHERE team_id=t.id) AS children FROM teams t ORDER BY t.name COLLATE NOCASE"):
-        teams.append({**dict(r), "weeks": weeks_list(r["weeks"])})
+        wl = weeks_list(r["weeks"])
+        teams.append({**dict(r), "weeks": wl, "ended": bool(wl) and max(x["to"] for x in wl) < cur_week()})
     users = []
     for u in conn.execute("SELECT * FROM users ORDER BY name COLLATE NOCASE, email"):
         users.append({"id": u["id"], "email": u["email"], "name": u["name"], "phone": u["phone"], "is_admin": bool(u["is_admin"]),
@@ -1136,7 +1341,16 @@ def r_admin_overview(ctx):
                       "teams": [{"id": r["id"], "name": r["name"], "role": r["role"]} for r in conn.execute(
                           "SELECT t.id,t.name,m.role FROM memberships m JOIN teams t ON t.id=m.team_id "
                           "WHERE m.user_id=? ORDER BY t.name COLLATE NOCASE", (u["id"],))]})
-    return {"teams": teams, "users": users, "mail_configured": MAIL_ENABLED, "base_url": BASE_URL}
+    return {"teams": teams, "users": users, "mail_configured": MAIL_ENABLED, "base_url": BASE_URL,
+            "backup": backup_status(conn), "retention_days": RETENTION_DAYS}
+
+
+def r_admin_archive_team(ctx, tid):
+    team_row(ctx, tid)
+    archived = bool(ctx.body.get("archived", True))
+    ctx.conn.execute("UPDATE teams SET archived_at=? WHERE id=?", (today().isoformat() if archived else "", int(tid)))
+    audit(ctx, tid, "arkiveret" if archived else "gendannet", "")
+    return {"ok": True, "retention_days": RETENTION_DAYS}
 
 
 def r_admin_new_team(ctx):
@@ -1168,6 +1382,8 @@ def r_admin_user_update(ctx, uid):
         raise ApiError(400, "Der skal være mindst én aktiv administrator")
     ctx.conn.execute("UPDATE users SET active=?, is_admin=? WHERE id=?", (int(active), int(is_admin), u["id"]))
     if not active:
+        cancel_cars(ctx, [r["id"] for r in ctx.conn.execute("SELECT id FROM cars WHERE user_id=? AND week>=?", (u["id"], cur_week()))],
+                    "chaufføren er deaktiveret")
         ctx.conn.execute("DELETE FROM sessions WHERE user_id=?", (u["id"],))
     return {"ok": True}
 
@@ -1180,6 +1396,8 @@ def r_admin_user_delete(ctx, uid):
         raise ApiError(400, "Du kan ikke slette dig selv")
     if u["is_admin"] and u["active"] and count_admins(ctx.conn) <= 1:
         raise ApiError(400, "Der skal være mindst én aktiv administrator")
+    cancel_cars(ctx, [r["id"] for r in ctx.conn.execute("SELECT id FROM cars WHERE user_id=? AND week>=?", (u["id"], cur_week()))],
+                "chaufføren er slettet")
     ctx.conn.execute("DELETE FROM users WHERE id=?", (u["id"],))
     return {"ok": True}
 
@@ -1227,8 +1445,11 @@ ROUTES = [
     _R("POST", r"/api/teams/(\d+)/cars/(\d+)/riders", r_add_rider),
     _R("DELETE", r"/api/teams/(\d+)/cars/(\d+)/riders/(\d+)", r_del_rider),
     _R("GET", r"/api/teams/(\d+)/stats", r_stats),
+    _R("GET", r"/api/teams/(\d+)/log", r_log),
+    _R("POST", r"/api/teams/(\d+)/cars/(\d+)/riders/(\d+)/status", r_rider_status),
     _R("GET", r"/api/admin/overview", r_admin_overview, "admin"),
     _R("POST", r"/api/admin/teams", r_admin_new_team, "admin"),
+    _R("POST", r"/api/admin/teams/(\d+)/archive", r_admin_archive_team, "admin"),
     _R("DELETE", r"/api/admin/teams/(\d+)", r_admin_del_team, "admin"),
     _R("POST", r"/api/admin/invite", r_admin_invite, "admin"),
     _R("POST", r"/api/admin/users/(\d+)", r_admin_user_update, "admin"),
@@ -1243,6 +1464,7 @@ STATIC_FILES = {
     "/weeks.js": ("weeks.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
     "/logo.svg": ("logo.svg", "image/svg+xml"),
     "/logo-reverse.svg": ("logo-reverse.svg", "image/svg+xml"),
     "/fonts/SAEM-Normal-Regular.ttf": ("fonts/SAEM-Normal-Regular.ttf", "font/ttf"),
@@ -1322,6 +1544,7 @@ class Handler(BaseHTTPRequestHandler):
                             if auth == "admin" and not ctx.user["is_admin"]:
                                 raise ApiError(403, "Kun for administratorer")
                         res = fn(ctx, *mt.groups())
+                    queue_mails(ctx.mails)  # først efter commit
                     return self._send(200, res, cookies=ctx.cookies, secure=ctx.secure)
                 raise ApiError(404, "Ikke fundet")
             if method == "GET" and path in STATIC_FILES:
@@ -1365,20 +1588,107 @@ def bootstrap_admin():
                   f"  {BASE_URL}/#invite={token}", flush=True)
 
 
+def set_state(key, value):
+    with closing(db()) as conn, conn:
+        conn.execute("INSERT OR REPLACE INTO app_state(key,value) VALUES (?,?)", (key, str(value)))
+
+
+def backup_status(conn):
+    st = {r["key"]: r["value"] for r in conn.execute("SELECT key,value FROM app_state WHERE key LIKE 'backup_%'")}
+    last = int(st.get("backup_last", 0) or 0)
+    return {"last": last, "ok": st.get("backup_ok", "") == "1", "error": st.get("backup_error", ""),
+            "stale": not last or time.time() - last > 36 * 3600, "copy_dir": bool(BACKUP_COPY_DIR),
+            "files": len(list(BACKUP_DIR.glob("samkorsel-*.db"))) if BACKUP_DIR.exists() else 0}
+
+
+def check_db_file(path):
+    """Kontrollerer en databasefil: integritet, fremmednøgler og at de vigtigste tabeller kan læses. Returnerer (ok, tekst)."""
+    try:
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as c:
+            res = c.execute("PRAGMA integrity_check").fetchall()
+            if [r[0] for r in res] != ["ok"]:
+                return False, "integritetstjek: " + "; ".join(str(r[0]) for r in res[:3])
+            if c.execute("PRAGMA foreign_key_check").fetchall():
+                return False, "fremmednøgler er brudt"
+            n = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            c.execute("SELECT COUNT(*) FROM cars").fetchone()
+        return True, f"{n} brugere"
+    except Exception as e:
+        return False, repr(e)
+
+
+def make_backup():
+    """Konsistent backup med SQLites backup-API (også mens databasen er i brug), kontrolleres bagefter. Returnerer filens sti."""
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    dst = BACKUP_DIR / time.strftime("samkorsel-%Y%m%d-%H%M%S.db")
+    with closing(sqlite3.connect(DB_PATH)) as src, closing(sqlite3.connect(dst)) as out:
+        src.backup(out)
+    ok, txt = check_db_file(dst)
+    if not ok:
+        dst.unlink(missing_ok=True)
+        raise RuntimeError("backup kunne ikke verificeres: " + txt)
+    for d in [BACKUP_DIR] + ([BACKUP_COPY_DIR] if BACKUP_COPY_DIR else []):
+        if d is not BACKUP_DIR:
+            d.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dst, d / dst.name)
+        for old in sorted(d.glob("samkorsel-*.db"))[:-BACKUP_KEEP]:
+            old.unlink()
+    return dst
+
+
+def alert_admins(subject, body):
+    with closing(db()) as conn:
+        mails = [(r["email"], subject, body) for r in conn.execute("SELECT email FROM users WHERE is_admin=1 AND active=1")]
+    queue_mails(mails)
+
+
+def purge_expired():
+    """Sletter arkiverede aktiviteter (med børn, biler og log) efter RETENTION_DAYS, og gammel ændringslog."""
+    n = 0
+    with closing(db()) as conn, conn:
+        if RETENTION_DAYS > 0:
+            limit = (today() - dt.timedelta(days=RETENTION_DAYS)).isoformat()
+            for t in conn.execute("SELECT id,name FROM teams WHERE archived_at!='' AND archived_at<=?", (limit,)).fetchall():
+                conn.execute("DELETE FROM teams WHERE id=?", (t["id"],))
+                n += 1
+                print(f"Slettede arkiveret aktivitet «{t['name']}» (opbevaringsfristen på {RETENTION_DAYS} dage er udløbet)", flush=True)
+        conn.execute("DELETE FROM audit WHERE at<?", (now() - AUDIT_KEEP_DAYS * 86400,))
+        conn.execute("DELETE FROM sessions WHERE expires_at<?", (now(),))
+        conn.execute("DELETE FROM tokens WHERE expires_at<?", (now() - 86400,))
+    return n
+
+
+_last_alert = [0.0]
+
+
 def backup_loop():
     while True:
         try:
-            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-            files = sorted(BACKUP_DIR.glob("samkorsel-*.db"))
+            files = sorted(BACKUP_DIR.glob("samkorsel-*.db")) if BACKUP_DIR.exists() else []
             if not files or time.time() - files[-1].stat().st_mtime > 86000:
-                dst = BACKUP_DIR / time.strftime("samkorsel-%Y%m%d-%H%M%S.db")
-                with closing(sqlite3.connect(DB_PATH)) as src, closing(sqlite3.connect(dst)) as out:
-                    src.backup(out)
-                for old in sorted(BACKUP_DIR.glob("samkorsel-*.db"))[:-BACKUP_KEEP]:
-                    old.unlink()
+                make_backup()
+                set_state("backup_last", now())
+                set_state("backup_ok", 1)
+                set_state("backup_error", "")
+        except Exception as e:
+            traceback.print_exc()
+            set_state("backup_ok", 0)
+            set_state("backup_error", str(e)[:200])
+            if time.time() - _last_alert[0] > 82800:
+                _last_alert[0] = time.time()
+                alert_admins("Samkørsel: backup fejlede", f"Den automatiske backup mislykkedes:\n{e}\n\nTjek serverens log.")
+        try:
+            purge_expired()
         except Exception:
             traceback.print_exc()
         time.sleep(3600)
+
+
+def cli_verify_backup(path):
+    """python server.py --verify-backup /data/backups/samkorsel-....db"""
+    ok, txt = check_db_file(path)
+    print(("OK: " if ok else "FEJL: ") + txt)
+    sys.exit(0 if ok else 1)
 
 
 def cli_reset_link(email):
@@ -1394,6 +1704,8 @@ def cli_reset_link(email):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--verify-backup":
+        cli_verify_backup(sys.argv[2])
     if len(sys.argv) == 3 and sys.argv[1] == "--reset-link":
         cli_reset_link(sys.argv[2])
         sys.exit(0)

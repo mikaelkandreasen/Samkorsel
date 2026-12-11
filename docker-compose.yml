@@ -5,6 +5,17 @@ services:
     image: ${SAMKORSEL_IMAGE:-ghcr.io/mikaelkandreasen/samkorsel}:${SAMKORSEL_VERSION:-latest}
     container_name: samkorsel
     restart: unless-stopped
+    # Hærdning: ingen rettigheder ud over det nødvendige, skrivebeskyttet filsystem (kun /data og /tmp kan skrives), begrænsede ressourcer
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${SAMKORSEL_MEM_LIMIT:-256m}
+    cpus: ${SAMKORSEL_CPUS:-1.0}
+    pids_limit: 100
     ports:
       - "${HOST_BIND:-0.0.0.0}:${HOST_PORT:-8080}:8080"
     environment:
@@ -23,16 +34,27 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-}
+      # Backup og opbevaring af persondata
+      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+      BACKUP_COPY_DIR: ${BACKUP_COPY_DIR:-}
+      RETENTION_DAYS: ${RETENTION_DAYS:-365}
     volumes:
       - samkorsel-data:/data
+      # Ekstern backup (anden disk/NAS): fjern # og sæt BACKUP_COPY_DIR=/backup-ekstern
+      # - ${BACKUP_HOST_DIR:-/mnt/nas/samkorsel}:/backup-ekstern
 
   # Valgfri Cloudflare Tunnel i samme stack. Aktiveres med COMPOSE_PROFILES=tunnel og CLOUDFLARE_TUNNEL_TOKEN.
   # I Cloudflare Zero Trust peger "Public hostname" på http://samkorsel:8080
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:-2026.5.0}
     profiles: ["tunnel"]
     container_name: samkorsel-cloudflared
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}

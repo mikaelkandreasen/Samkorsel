@@ -3,6 +3,12 @@ const {esc, isoWeekKey, weekMonday, shiftWeek, dayDate, fmtDay, wkNum, wkYear, f
   weekActive, startWeek, smartWeek, prevRange, nextRange, nextTheme} = SK;
 const DAYS = ['Mandag','Tirsdag','Onsdag','Torsdag','Fredag','Lørdag','Søndag'];
 const DIRS = [['aflever','Aflevering'],['hent','Hentning']];
+const STATE_PILL = {done: ['ok', '✓ Afsluttet'], underway: ['none', '● Undervejs'], attention: ['warn', '⚠ Uafklaret']};
+const RSTATUS = [['picked', 'Hentet'], ['delivered', 'Afleveret'], ['noshow', 'Mødte ikke op']];
+const RMARK = {picked: '● hentet', delivered: '✓ afleveret', noshow: '✕ mødte ikke op'};
+const LOGTXT = {bil_oprettet: 'Bil oprettet', bil_aflyst: 'Bil aflyst', barn_i_bil: 'Barn i bil', barn_ud_af_bil: 'Barn ud af bil', status: 'Status',
+  fordelt: 'Fordelt automatisk', indstillinger: 'Indstillinger', rolle: 'Rolle ændret', børn_tilføjet: 'Børn tilføjet', barn_fjernet: 'Barn fjernet',
+  medlem_fjernet: 'Medlem fjernet', arkiveret: 'Arkiveret', gendannet: 'Gendannet'};
 const THEME_LABEL = {system: 'Automatisk', light: 'Lys', dark: 'Mørk'};
 const THEME_ICON = {system: '🖥️', light: '☀️', dark: '🌙'};
 const $ = s => document.querySelector(s);
@@ -12,7 +18,7 @@ const store = {
 };
 
 // ---------- tilstand ----------
-const S = {version:'', modal:null, view:'login', me:null, teams:[], vehicles:[], teamId:null, week:SK.defaultWeek(),
+const S = {log:null, version:'', modal:null, view:'login', me:null, teams:[], vehicles:[], teamId:null, week:SK.defaultWeek(),
            data:null, stats:null, admin:null, accept:null, msg:'', link:null, forgot:false, hashRead:false,
            theme: ['light','dark'].includes(store.get('sk_theme')) ? store.get('sk_theme') : 'system',
            sidebar: store.get('sk_sidebar') === '1'};
@@ -68,10 +74,11 @@ function applyMe(m){
 }
 async function loadMe(){ applyMe(await api('GET', '/api/me')); }
 async function loadTeam(){
-  S.data = S.stats = null;
+  S.data = S.stats = S.log = null;
   if (!S.teamId) return;
   try {
     [S.data, S.stats] = await Promise.all([api('GET', `/api/teams/${S.teamId}/week/${S.week}`), api('GET', `/api/teams/${S.teamId}/stats`)]);
+    if (isTeamAdmin()) S.log = (await api('GET', `/api/teams/${S.teamId}/log`)).log;
     store.set('sk_team', String(S.teamId));
   } catch(e){ toast(e.message); }
 }
@@ -161,11 +168,19 @@ function slotHTML(day, dir){
     const kids = D.children.filter(k => k.parents.includes(c.user_id)).map(k => k.name);
     h += `<div class="car"><div class="car-head"><strong class="${mine ? 'mine' : ''}">🚗 ${esc(c.driver)}</strong>
       <span class="badge ${left === 0 ? 'full' : ''}">${left === 0 ? 'Fuld' : left + ' ledig' + (left > 1 ? 'e' : '')} · ${c.riders.length}/${c.seats}</span>
+      ${STATE_PILL[c.state] ? `<span class="pill ${STATE_PILL[c.state][0]}">${STATE_PILL[c.state][1]}</span>` : ''}
       ${mine || isTeamAdmin() ? `<button type="button" class="x" title="Fjern bil" data-act="delcar" data-id="${c.id}">✕</button>` : ''}</div>
       <div class="note">${phoneLink(c.phone)}</div>
       <div class="note">${esc(c.vehicle)}${kids.length ? ' · forælder til ' + esc(kids.join(', ')) : ''}${c.note ? ' · ' + esc(c.note) : ''}</div>`;
     if (c.riders.length) h += `<div class="chips">` + c.riders.map(r =>
-      `<span class="chip${byId[r] && isMine(byId[r]) ? ' mine' : ''}">${byId[r] ? childBtn(byId[r], 'chipname') : '?'}<button type="button" class="x" title="Fjern fra bilen" data-act="delrider" data-car="${c.id}" data-child="${r}">×</button></span>`).join('') + `</div>`;
+      `<span class="chip${byId[r] && isMine(byId[r]) ? ' mine' : ''}${c.status && c.status[r] === 'noshow' ? ' warn' : ''}">${byId[r] ? childBtn(byId[r], 'chipname') : '?'}${c.status && c.status[r] ? `<span class="rmark">${RMARK[c.status[r]]}</span>` : ''}<button type="button" class="x" title="Fjern fra bilen" data-act="delrider" data-car="${c.id}" data-child="${r}">×</button></span>`).join('') + `</div>`;
+    if ((mine || isTeamAdmin()) && c.riders.length && c.date && c.date <= D.today){
+      const sk = key + '-st' + c.id;
+      h += `<details class="add" data-key="${sk}"${openKeys.has(sk) || c.state === 'attention' ? ' open' : ''}><summary>Registrér hentet / afleveret</summary><div class="rstat">` +
+        c.riders.map(r => `<div class="rrow"><span>${esc((byId[r] || {}).name || '?')}</span><span class="rbtns">` + RSTATUS.map(([k, t]) =>
+          `<button type="button" class="small${c.status && c.status[r] === k ? ' primary' : ''}" aria-pressed="${!!(c.status && c.status[r] === k)}" data-act="rstatus" data-car="${c.id}" data-child="${r}" data-status="${c.status && c.status[r] === k ? '' : k}">${t}</button>`).join('') + `</span></div>`).join('') +
+        `</div></details>`;
+    }
     if (left > 0 && notRiding.length)
       h += `<form class="inline" data-form="addrider" data-car="${c.id}"><select name="child" aria-label="Barn">${childOpts(notRiding, needIds)}</select><button class="primary">Kør med</button></form>`;
     if (mine){
@@ -243,6 +258,31 @@ function weekText(){
   return lines.join('\n');
 }
 
+function attentionHTML(){
+  const list = (S.stats && S.stats.attention) || [];
+  if (!list.length) return '';
+  return `<div class="alert" role="alert"><strong>⚠ ${list.length === 1 ? 'En kørsel er uafklaret' : list.length + ' kørsler er uafklarede'}</strong>
+    <div class="hint">Børnene er ikke registreret som afleveret eller hentet. Chaufføren eller en administrator kan registrere det i ugeplanen for den pågældende uge.</div><ul class="mylist">` +
+    list.slice(0, 6).map(a => `<li>${DAYS[a.day]} ${fmtDay(new Date(a.date + 'T00:00:00Z'))} ${dirName(a.dir)} (${esc(a.driver)}): ${esc(a.children.join(', '))}</li>`).join('') + `</ul></div>`;
+}
+function dashboardHTML(D){
+  const rideKey = new Set(D.cars.flatMap(c => c.riders.map(r => `${r}-${c.day}-${c.dir}`)));
+  const missing = D.needs.filter(n => !rideKey.has(`${n.child_id}-${n.day}-${n.dir}`)).length;
+  const parentsWithKids = new Set(D.children.flatMap(c => c.parents));
+  const noKids = D.members.filter(m => m.role === 'member' && !m.invited && !parentsWithKids.has(m.id)).length;
+  const open = ((S.stats && S.stats.attention) || []).length;
+  const tiles = [['Børn', D.children.length], ['Forældre', D.members.length], ['Biler (uge)', D.cars.length],
+    ['Pladser (uge)', D.cars.reduce((a, c) => a + c.seats, 0)], ['Mangler plads', missing, missing], ['Uafklarede ture', open, open],
+    ['Forældre uden børn valgt', noKids, noKids]];
+  return `<div class="tiles">` + tiles.map(([t, n, w]) => `<div class="stat${w ? ' warn' : ''}"><b>${n}</b><span>${t}</span></div>`).join('') + `</div>`;
+}
+function logPanel(){
+  if (!S.log) return '';
+  const rows = S.log.length ? `<table class="t"><tr><th>Tid</th><th>Hvem</th><th>Hvad</th></tr>` + S.log.slice(0, 60).map(e =>
+    `<tr><td>${esc(new Date(e.at * 1000).toLocaleString('da-DK', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}))}</td><td>${esc(e.actor)}</td>
+    <td>${esc(LOGTXT[e.action] || e.action)}<div class="hint">${esc(e.detail)}</div></td></tr>`).join('') + `</table>` : '<p class="muted">Ingen ændringer endnu.</p>';
+  return panel('p-log', '🧾 Ændringslog', `<div class="hint">De seneste ændringer i aktiviteten. Gemmes i 12 måneder.</div>${rows}`);
+}
 function weekHTML(){
   const D = S.data, todayKey = isoWeekKey(new Date()), todayIdx = (new Date().getDay() + 6) % 7;
   const mon = weekMonday(S.week), sun = dayDate(S.week, 6);
@@ -259,6 +299,7 @@ function weekHTML(){
   }
   const rideKey = new Set(D.cars.flatMap(c => c.riders.map(r => `${r}-${c.day}-${c.dir}`)));
   const total = D.needs.length, got = D.needs.filter(n => rideKey.has(`${n.child_id}-${n.day}-${n.dir}`)).length, miss = total - got;
+  h += attentionHTML();
   h += myOverview(D);
   h += `<div class="summary"><div class="stats">
       <div class="stat"><b>${total}</b><span>har behov</span></div>
@@ -337,7 +378,7 @@ function settingsPanel(D){
 }
 function statsPanel(){
   const st = S.stats;
-  return panel('p-stats', '📊 Kørselsoversigt', `<div class="hint">Alle uger</div><table class="t"><tr><th>Chauffør</th><th class="r">Ture</th><th class="r">Børn kørt</th></tr>` +
+  return panel('p-stats', '📊 Overblik og kørselsoversigt', (isTeamAdmin() ? dashboardHTML(S.data) : '') + `<div class="hint">Alle uger</div><table class="t"><tr><th>Chauffør</th><th class="r">Ture</th><th class="r">Børn kørt</th></tr>` +
     st.drivers.map(d => `<tr><td>${esc(d.name)}</td><td class="r">${d.driven}</td><td class="r">${d.carried}</td></tr>`).join('') + `</table>
     <table class="t"><tr><th>Barn</th><th class="r">Gange med i bil</th></tr>` +
     st.children.map(c => `<tr><td>${esc(c.name)}</td><td class="r">${c.rode}</td></tr>`).join('') + `</table>`);
@@ -345,7 +386,7 @@ function statsPanel(){
 function sidebarHTML(){
   const D = S.data;
   if (!D) return '';
-  return `<div class="backdrop" data-act="togglesidebar"></div><aside class="sidebar" aria-label="Stamdata og indstillinger"><div class="sidehead"><strong>Børn, biler og indstillinger</strong><button type="button" class="x" data-act="togglesidebar" aria-label="Luk sidebjælken">✕</button></div>${kidsAndCarsPanel(D)}${membersPanel(D)}${isTeamAdmin() ? settingsPanel(D) : ''}${S.stats ? statsPanel() : ''}</aside>`;
+  return `<div class="backdrop" data-act="togglesidebar"></div><aside class="sidebar" aria-label="Stamdata og indstillinger"><div class="sidehead"><strong>Børn, biler og indstillinger</strong><button type="button" class="x" data-act="togglesidebar" aria-label="Luk sidebjælken">✕</button></div>${kidsAndCarsPanel(D)}${membersPanel(D)}${isTeamAdmin() ? settingsPanel(D) : ''}${S.stats ? statsPanel() : ''}${isTeamAdmin() ? logPanel() : ''}</aside>`;
 }
 
 function teamHTML(){
@@ -373,13 +414,20 @@ function accountHTML(){
 }
 
 // ---------- administration ----------
+function backupCard(b){
+  const bad = !b.ok && b.error || b.stale;
+  const when = b.last ? new Date(b.last * 1000).toLocaleString('da-DK') : 'aldrig';
+  return `<div class="card"><h2>Backup</h2><div class="${bad ? 'error' : 'callout'}">${bad ? '⚠ ' : '✓ '}Seneste backup: ${esc(when)} · ${b.files} filer${b.copy_dir ? ' · kopi på ekstern placering' : ''}${b.error ? ' · Fejl: ' + esc(b.error) : ''}</div>
+    <p class="hint">Daglig backup kontrolleres automatisk (integritetstjek). ${b.copy_dir ? '' : 'Sæt BACKUP_COPY_DIR for at gemme en kopi uden for databasens volumen.'}</p></div>`;
+}
 function adminHTML(){
   const A = S.admin;
   if (!A) return `<div class="empty">Henter …</div>`;
   return `${A.mail_configured ? '' : '<div class="error">Mail er ikke sat op på serveren – invitationslinks skal sendes manuelt (de vises her).</div>'}
   <div class="card"><h2>Aktiviteter</h2><table class="t"><tr><th>Navn</th><th>Uger</th><th class="r">Medlemmer</th><th class="r">Børn</th><th></th></tr>` +
-    A.teams.map(t => `<tr><td>${esc(t.name)}</td><td>${esc(periodText(t.weeks))}</td><td class="r">${t.members}</td><td class="r">${t.children}</td>
-      <td class="r"><button type="button" class="x" title="Slet aktivitet" data-act="delteam" data-id="${t.id}" data-name="${esc(t.name)}">✕</button></td></tr>`).join('') + `</table>
+    A.teams.map(t => `<tr><td>${esc(t.name)}${t.archived_at ? ` <span class="tag warn">Arkiveret ${esc(t.archived_at)}</span>` : t.ended ? ' <span class="tag warn">Afsluttet</span>' : ''}</td><td>${esc(periodText(t.weeks))}</td><td class="r">${t.members}</td><td class="r">${t.children}</td>
+      <td class="r"><button type="button" class="small" data-act="archive" data-id="${t.id}" data-v="${t.archived_at ? 0 : 1}">${t.archived_at ? 'Gendan' : 'Arkivér'}</button> <button type="button" class="x" title="Slet aktivitet" data-act="delteam" data-id="${t.id}" data-name="${esc(t.name)}">✕</button></td></tr>`).join('') + `</table>
+    <p class="hint">En arkiveret aktivitet er skjult for alle medlemmer.${A.retention_days ? ` Børn, biler og log slettes automatisk ${A.retention_days} dage efter arkivering.` : ' Automatisk sletning er slået fra.'} Arkivér aktiviteter, når sæsonen er slut.</p>
     <h3>Ny aktivitet</h3>
     <form class="form" data-form="newteam"><label>Navn<input name="name" maxlength="60" required placeholder="fx Fodboldskole U11"></label>
       <div class="hint">Ugedage med samkørsel</div><div class="chips">` + DAYS.map((d, i) => `<label class="check"><input type="checkbox" name="d${i}" ${i < 5 ? 'checked' : ''}> ${d}</label>`).join('') + `</div>
@@ -387,6 +435,7 @@ function adminHTML(){
       <label>Uger aktiviteten kører (fx 10-12, 15)<input name="weeks" placeholder="10-12, 15" required></label></div>
       <button class="primary">Opret aktivitet</button></form>
     <p class="hint">Du bliver selv administrator for aktiviteten. Flere år kan tilføjes bagefter i aktivitetens indstillinger. Administratorer ser kun en aktivitets indhold, hvis de er medlem.</p></div>
+  ${backupCard(A.backup)}
   <div class="card"><h2>Invitér bruger</h2><form class="form" data-form="admininvite">
     <div class="row"><label>E-mail<input name="email" type="email" required></label><label>Navn (valgfrit)<input name="name" maxlength="60"></label></div>
     <div class="row"><label>Aktivitet<select name="team_id"><option value="">(ingen aktivitet endnu)</option>${A.teams.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select></label>
@@ -486,6 +535,9 @@ document.addEventListener('click', e => {
     case 'dismisslink': S.link = null; return render();
     case 'alloc': return act(async () => allocMsg(await api('POST', `/api/teams/${t}/allocate`, {week: S.week, day: +d.day, dir: d.dir})));
     case 'allocweek': return act(async () => allocMsg(await api('POST', `/api/teams/${t}/allocate`, {week: S.week})));
+    case 'rstatus': return act(() => api('POST', `/api/teams/${t}/cars/${d.car}/riders/${d.child}/status`, {status: d.status}));
+    case 'archive': if (d.v === '0' || confirmed('Arkivér aktiviteten? Den skjules for alle medlemmer og slettes automatisk efter opbevaringsfristen.'))
+      act(() => api('POST', `/api/admin/teams/${d.id}/archive`, {archived: d.v === '1'}), d.v === '1' ? 'Arkiveret' : 'Gendannet'); return;
     case 'noneed': return act(() => api('POST', `/api/teams/${t}/needs`, {child_id: +d.child, week: S.week, day: +d.day, dir: d.dir, needed: false}));
     case 'copyweek': return navigator.clipboard.writeText(weekText()).then(() => toast('Ugens plan er kopieret – indsæt den fx i jeres beskedgruppe', true), () => toast('Kunne ikke kopiere'));
     case 'copyprev': return act(async () => {
@@ -496,7 +548,9 @@ document.addEventListener('click', e => {
     case 'gowk': return goWeek(d.week);
     case 'addthisweek': return saveWeeks([...S.data.team.weeks, {from: S.week, to: S.week}]);
     case 'delrange': return saveWeeks(S.data.team.weeks.filter((_, i) => i !== +d.i));
-    case 'delcar': if (confirmed('Fjern denne bil og dens passagerer?')) act(() => api('DELETE', `/api/teams/${t}/cars/${d.id}`)); return;
+    case 'delcar': if (confirmed('Aflys denne bil? Børnene flyttes til andre biler, hvis der er plads, og berørte forældre får besked på mail.'))
+      act(async () => { const r = await api('DELETE', `/api/teams/${t}/cars/${d.id}`);
+        if (r.moved || r.missing) toast(`${r.moved} flyttet til anden bil${r.missing ? `, ${r.missing} mangler nu plads` : ''}`, !r.missing); }); return;
     case 'delrider': return act(() => api('DELETE', `/api/teams/${t}/cars/${d.car}/riders/${d.child}`));
     case 'delchild': if (confirmed(`Fjern ${d.name} fra aktiviteten?`)) act(() => api('DELETE', `/api/teams/${t}/children/${d.id}`)); return;
     case 'delmember': {

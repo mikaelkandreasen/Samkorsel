@@ -25,7 +25,7 @@ Uden mail virker appen stadig: administratoren ser invitationslinket i appen og 
 | `docker-compose.yml` | **Standard, bruges af Dockhand.** Henter et færdigt image fra GitHub. Der bygges intet på serveren. |
 | `docker-compose.build.yml` | Bygger imaget selv fra `Dockerfile` (udvikling eller egen server med build). |
 
-Imaget udgives automatisk, når en version tagges (`v1.4.2` osv.), eller manuelt via Actions → Release → Run workflow. Pakken `ghcr.io/<ejer>/samkorsel` skal sættes til **Public** på GitHub (**Package settings → Change visibility**), ellers skal Dockhand have login til `ghcr.io`.
+Imaget udgives automatisk, når en version tagges (`v1.5.0` osv.), eller manuelt via Actions → Release → Run workflow. Pakken `ghcr.io/<ejer>/samkorsel` skal sættes til **Public** på GitHub (**Package settings → Change visibility**), ellers skal Dockhand have login til `ghcr.io`.
 
 ### Fejlen `mkdir /root/.docker: read-only file system`
 
@@ -56,7 +56,7 @@ SMTP_PASSWORD=<SMTP-nøglen>
 SMTP_FROM=Samkørsel <samkorsel@example.com>
 ```
 
-Lad `ADMIN_PASSWORD` stå **tom**, så udskrives et engangslink i containerens log. Pin gerne `SAMKORSEL_VERSION` til en bestemt version (fx `1.4.2`) i stedet for `latest`.
+Lad `ADMIN_PASSWORD` stå **tom**, så udskrives et engangslink i containerens log. Pin gerne `SAMKORSEL_VERSION` til en bestemt version (fx `1.5.0`) i stedet for `latest`.
 
 5. **Deploy.** Containeren skal blive *running* og efter lidt tid *healthy*.
 6. Test på lokalnettet: `http://<server-ip>:666/api/healthz` skal svare `{"ok": true, "version": "…"}`.
@@ -108,10 +108,19 @@ Vælg én af to veje:
 
 ## Backup
 
-Appen tager en backup pr. døgn og gemmer de seneste 14 i `/data/backups`. Kopiér dem væk fra maskinen jævnligt:
-`docker cp samkorsel:/data/backups ./samkorsel-backup`
+Appen tager en konsistent backup pr. døgn (SQLites backup-API), kontrollerer den med et integritetstjek og gemmer de seneste 14 i `/data/backups`.
+Status vises under **Administration → Backup**, og administratorer får en mail, hvis en backup fejler.
+
+**Ekstern kopi (anbefalet):** montér en mappe på en anden disk eller NAS, fx i `.env`: `BACKUP_HOST_DIR=/mnt/nas/samkorsel` og `BACKUP_COPY_DIR=/backup-ekstern`, og fjern `#` ved volumenlinjen i `docker-compose.yml`. Backup i samme volumen beskytter ikke mod, at disken går tabt.
+Mål: RPO højst ét døgn. Kontrollér en backupfil med `python server.py --verify-backup /data/backups/<fil>` (i containerens terminal).
 
 **Gendan:** stop stacken, kopiér den ønskede backupfil til `/data/samkorsel.db` i volumen `samkorsel-data`, og start igen.
+Prøv en gendannelse på en test-stack et par gange om året.
+
+## Opbevaring af persondata
+
+Når sæsonen er slut: **Administration → Aktiviteter → Arkivér**. Arkiverede aktiviteter er skjult for alle og slettes automatisk (børn, biler, log) efter `RETENTION_DAYS` dage (standard 365, 0 = aldrig). Gendan en aktivitet inden da med **Gendan**.
+
 Se også [DESIGNBESLUTNINGER.md](DESIGNBESLUTNINGER.md).
 
 ## Fejlsøgning
