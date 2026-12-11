@@ -10,6 +10,7 @@ const LOGTXT = {bil_oprettet: 'Bil oprettet', bil_aflyst: 'Bil aflyst', barn_i_b
   fordelt: 'Fordelt automatisk', indstillinger: 'Indstillinger', rolle: 'Rolle ændret', børn_tilføjet: 'Børn tilføjet', barn_fjernet: 'Barn fjernet',
   medlem_fjernet: 'Medlem fjernet', arkiveret: 'Arkiveret', gendannet: 'Gendannet', frosset: 'Plan frosset', åbnet: 'Plan åbnet',
   frossen_ændring: 'Ændring i frossen plan', fravær: 'Fravær meldt', fravær_fjernet: 'Fravær fjernet', masseinvitation: 'Masseinvitation',
+  tur_ønsket: 'Kørsel ønsket', tur_taget: 'Tur taget', tur_frigivet: 'Tur frigivet', tur_aflyst: 'Tur aflyst',
   eksport: 'Eksport', kopieret_fra: 'Kopieret fra tidligere aktivitet'};
 const THEME_LABEL = {system: 'Automatisk', light: 'Lys', dark: 'Mørk'};
 const THEME_ICON = {system: '🖥️', light: '☀️', dark: '🌙'};
@@ -97,6 +98,7 @@ async function refresh(){
   await loadMe();
   if (S.view === 'team') await loadTeam();
   if (S.view === 'admin') await loadAdmin();
+  if (S.view === 'lifts' && S.teamId) S.lifts = await api('GET', `/api/teams/${S.teamId}/lifts`);
 }
 
 // ---------- hjælpere til visning ----------
@@ -433,6 +435,46 @@ function teamHTML(){
   return `${S.sidebar ? sidebarHTML() : ''}<main>${weekHTML()}</main>`;
 }
 
+// ---------- vi henter hinanden ----------
+const localISO = (add = 0) => { const d = new Date(); d.setDate(d.getDate() + add); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const fmtLiftDate = iso => { const d = new Date(iso + 'T00:00:00'); return d.toLocaleDateString('da-DK', {weekday: 'long', day: 'numeric', month: 'long'}); };
+function liftCard(x){
+  const mine = x.requester.id === S.me.id, drv = x.driver, iDrive = drv && drv.id === S.me.id;
+  const who = mine ? 'Dig' : esc(x.requester.name);
+  return `<div class="lift ${drv ? 'taken' : 'open'}"><div class="slothead"><h4>${x.leg === 'retur' ? '↩ Retur' : '➡️ Tur'} · kl. ${esc(x.time)}</h4>
+    <span class="pill ${drv ? 'ok' : 'warn'}">${drv ? '✓ Har chauffør' : '⚠ Mangler chauffør'}</span></div>
+    <div><strong>${esc(x.origin)} → ${esc(x.dest)}</strong></div>
+    <div class="hint">${who} · ${x.pax} person${x.pax > 1 ? 'er' : ''}${mine ? '' : ' · ' + phoneLink(x.requester.phone)}</div>
+    ${x.note ? `<div class="hint">${esc(x.note)}</div>` : ''}
+    ${drv ? `<div class="hint">Kører: ${iDrive ? 'dig' : esc(drv.name) + ' · ' + phoneLink(drv.phone)}</div>` : ''}
+    <div class="btns">${!mine && !drv ? `<button type="button" class="primary" data-act="liftake" data-id="${x.id}">Tag turen</button>` : ''}
+      ${iDrive ? `<button type="button" data-act="lifrelease" data-id="${x.id}">Kan alligevel ikke</button>` : ''}
+      ${mine || isTeamAdmin() ? `<button type="button" class="danger" data-act="lifcancel" data-id="${x.id}" data-pair="${x.pair}">Slet</button>` : ''}</div></div>`;
+}
+function liftsHTML(){
+  const L = S.lifts;
+  if (!S.teams.length) return `<div class="card empty">Du er ikke med i nogen aktiviteter endnu.</div>`;
+  const byDate = {};
+  (L ? L.lifts : []).forEach(x => (byDate[x.date] = byDate[x.date] || []).push(x));
+  const open = L ? L.lifts.filter(x => !x.driver && x.requester.id !== S.me.id).length : 0;
+  return `<div class="pagehead"><div><h2>🤝 Vi henter hinanden</h2>
+    <div class="sub">Voksne, der ønsker at blive kørt fra A til B – og andre, der vil tage en tur.</div></div>
+    ${S.teams.length > 1 ? `<select aria-label="Aktivitet" data-act-change="liftteam">${S.teams.map(t => `<option value="${t.id}"${t.id === S.teamId ? ' selected' : ''}>${esc(t.name)}</option>`).join('')}</select>` : `<strong>${esc(team().name)}</strong>`}</div>
+  <div class="card"><label class="check"><input type="checkbox" data-act-change="liftsub" ${L && L.subscribed ? 'checked' : ''}> Abonnér: send mig en mail, når nogen ønsker en tur i denne aktivitet</label>
+    <p class="hint">Mails indeholder aldrig telefonnumre. Kontaktoplysninger vises kun her i appen for medlemmer.</p></div>
+  <div class="card"><h3>Ønsk en tur</h3><form class="form" data-form="liftnew">
+    <div class="row"><label>Fra<input name="origin" maxlength="80" placeholder="fx Virring Hallen" required></label><label>Til<input name="dest" maxlength="80" placeholder="fx Aarhus H" required></label></div>
+    <div class="row"><label>Dato<input name="date" type="date" min="${localISO()}" value="${localISO(1)}" required></label><label>Tidspunkt<input name="time" type="time" required></label>
+      <label>Antal personer<input name="pax" type="number" min="1" max="6" value="1"></label></div>
+    <label class="check"><input type="checkbox" name="roundtrip" data-act-change="liftrt"> Jeg vil også køres hjem igen (tur/retur)</label>
+    <div class="row" id="rt-row" hidden><label>Returdato<input name="return_date" type="date" min="${localISO()}" value="${localISO(1)}"></label><label>Tidspunkt for retur<input name="return_time" type="time"></label></div>
+    <label>Bemærkning (valgfri)<input name="note" maxlength="200" placeholder="fx har kuffert med"></label>
+    <button class="primary">Send ønske</button></form></div>
+  <h3>Kommende ture ${open ? `<span class="tag warn">${open} mangler chauffør</span>` : ''}</h3>` +
+  (!L ? '<p class="muted">Henter …</p>' : !L.lifts.length ? '<div class="card empty">Ingen ønsker lige nu.</div>' :
+    Object.keys(byDate).sort().map(d => `<h4 class="sub">${esc(fmtLiftDate(d))}</h4><div class="liftgrid">${byDate[d].map(liftCard).join('')}</div>`).join(''));
+}
+
 // ---------- konto ----------
 function accountHTML(){
   return `<div class="card"><h2>Min konto</h2><p class="hint">${esc(S.me.email)}</p>
@@ -523,6 +565,7 @@ function headerHTML(){
       <div class="weeknav"><button type="button" data-act="prev" aria-label="Forrige uge">‹</button>
       <div class="label">Uge ${wkNum(S.week)}<small>${fmtDay(weekMonday(S.week))} – ${fmtDay(sun)} ${sun.getUTCFullYear()}</small></div>
       <button type="button" data-act="next" aria-label="Næste uge">›</button>
+      <button type="button" data-act="golifts" title="Voksne, der ønsker at blive kørt fra A til B">🤝 Vi henter hinanden</button>
       ${teamWeeks().length ? '<button type="button" data-act="start" title="Gå til aktivitetens første uge">Start</button>' : ''}</div>`;
   } else if (S.view !== 'team') nav = `<button type="button" data-act="gohome">← Tilbage til ugeplan</button>`;
   return `<header>${toggle}<h1 data-act="gohome" title="Samkørsel"><img src="/logo-reverse.svg" alt="SAEM"></h1><span class="appname">Samkørsel</span>${nav}<div class="spacer usermenu"><span class="hint">${esc(S.me.name || S.me.email)}</span>
@@ -536,7 +579,7 @@ function render(){
   let h;
   if (S.view === 'login') h = loginHTML();
   else if (S.view === 'accept') h = acceptHTML();
-  else h = headerHTML() + (S.view === 'team' ? teamHTML() : `<main>${S.view === 'account' ? accountHTML() : adminHTML()}</main>`);
+  else h = headerHTML() + (S.view === 'team' ? teamHTML() : `<main>${S.view === 'account' ? accountHTML() : S.view === 'lifts' ? liftsHTML() : adminHTML()}</main>`);
   if (S.modal && S.view === 'team') h += modalHTML();
   if (S.version && S.view !== 'login' && S.view !== 'accept') h += `<footer class="foot">Samkørsel v${esc(S.version)} · MIT-licens</footer>`;
   $('#app').innerHTML = h;
@@ -568,6 +611,15 @@ document.addEventListener('click', e => {
     case 'gohome': return goView('team');
     case 'goacct': return goView('account');
     case 'goadmin': return goView('admin');
+    case 'golifts': S.lifts = null; return goView('lifts');
+    case 'liftake': return act(() => api('POST', `/api/teams/${t}/lifts/${d.id}/take`, {}), 'Turen er din – den, der ønsker den, har fået besked');
+    case 'lifrelease': if (confirmed('Frigiv turen? Den, der ønsker den, får besked, og turen bliver åben igen.')) act(() => api('POST', `/api/teams/${t}/lifts/${d.id}/release`, {}), 'Turen er åben igen'); return;
+    case 'lifcancel': {
+      const sibs = (S.lifts ? S.lifts.lifts : []).filter(x => x.pair === d.pair).length > 1;
+      const both = sibs && confirmed('Slet både tur og retur?\n\nOK = slet begge.\nAnnullér = vælg derefter, om kun denne tur skal slettes.');
+      if (both || confirmed('Slet kun denne tur? Chaufføren får besked.')) act(() => api('DELETE', `/api/teams/${t}/lifts/${d.id}${both ? '?pair=1' : ''}`), 'Slettet');
+      return;
+    }
     case 'gocars': S.sidebar = true; store.set('sk_sidebar', '1'); openKeys.add('p-kids');
       return goView('team').then(() => { const el = document.querySelector('[data-key="p-kids"]'); if (el) el.scrollIntoView({block: 'start'}); });
     case 'togglesidebar': S.sidebar = !S.sidebar; store.set('sk_sidebar', S.sidebar ? '1' : '0'); return render();
@@ -636,6 +688,9 @@ document.addEventListener('change', e => {
   const el = e.target;
   if (el.dataset.actChange === 'team'){ S.teamId = +el.value; S.week = smartWeek(teamWeeks()); return act(() => Promise.resolve()); }
   if (el.dataset.actChange === 'role') return act(() => api('POST', `/api/teams/${S.teamId}/members/${el.dataset.uid}`, {role: el.value}));
+  if (el.dataset.actChange === 'liftteam'){ S.teamId = +el.value; store.set('sk_team', String(S.teamId)); S.lifts = null; return act(() => Promise.resolve()); }
+  if (el.dataset.actChange === 'liftsub') return act(() => api('POST', `/api/teams/${S.teamId}/lifts/subscribe`, {subscribed: el.checked}), el.checked ? 'Du får mail om nye ønsker' : 'Abonnement slået fra');
+  if (el.dataset.actChange === 'liftrt'){ const r = $('#rt-row'); if (r) r.hidden = !el.checked; return; }
   if (el.dataset.actChange === 'seat') return act(() => api('POST', `/api/teams/${S.teamId}/children/${el.dataset.id}/seat`, {needs_seat: el.checked}), 'Gemt');
   if (el.dataset.actChange === 'absent') return act(async () => {
     const r = await api('POST', `/api/teams/${S.teamId}/absence`, {child_id: +el.dataset.id, week: S.week, absent: el.checked});
@@ -691,6 +746,11 @@ document.addEventListener('submit', async e => {
     }
     case 'addchildren': return act(() => api('POST', `/api/teams/${t}/children`, {names: v.names}));
     case 'invite': return act(async () => { S.link = {...await api('POST', `/api/teams/${t}/invite`, v), email: v.email}; });
+    case 'liftnew': return act(async () => {
+      const body = {origin: v.origin, dest: v.dest, date: v.date, time: v.time, pax: v.pax, note: v.note};
+      if ('roundtrip' in v){ body.return_date = v.return_date; body.return_time = v.return_time; if (!v.return_time) throw new Error('Skriv tidspunkt for returen'); }
+      await api('POST', `/api/teams/${t}/lifts`, body); f.reset();
+    }, 'Dit ønske er sendt');
     case 'invitemany': return act(async () => { S.bulk = (await api('POST', `/api/teams/${t}/invite-many`, {emails: v.emails, role: 'member'})).results; });
     case 'copyseason': {
       let weeks;

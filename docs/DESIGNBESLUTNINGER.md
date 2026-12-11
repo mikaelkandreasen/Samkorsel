@@ -155,3 +155,10 @@ Et eksternt teknisk review (december 2026) pegede på, at appen løste "hvem kø
 - **Kalender-feed:** token er 256 bit, vises én gang og gemmes kun som hash; nulstilling ugyldiggør det gamle link. Feedet indeholder fornavne på børn og chaufførens navn, fordi brugeren selv bad om det, men aldrig telefonnumre. Hvem som helst med linket kan læse kalenderen, så det skal behandles som en adgangskode.
 - **Påmindelser** sendes af den eksisterende timesløjfe efter `REMINDER_HOUR` og dedupliceres i `reminders_sent`.
 - **Autostole** er en hård begrænsning, ikke en præference: et barn, der skal have autostol, placeres aldrig i en bil uden ledig pude.
+
+## F. v1.7.0 – Vi henter hinanden
+
+- **Separat ben:** voksenture har ingen biler, børn eller uger, så de ligger i deres egen tabel (`lifts`) og side i stedet for at presse dem ind i ugeplanen.
+- **Tur/retur = to ben** med samme `pair_id`, fordi returen ofte har en anden chauffør og et andet tidspunkt. Et ben kan tages af én chauffør; "nogen nåede det først" afgøres atomisk i databasen (`UPDATE … WHERE driver_id IS NULL`).
+- **"Abonnere på at tage en tur"** er tolket som to ting: at *tage* (tilmelde sig som chauffør på) en konkret tur, og at *abonnere* på besked om nye ønsker. Gentagne, faste ture (fx hver torsdag) er ikke bygget; det kan tilføjes, hvis behovet er der.
+- **Persondata:** navn og telefonnummer vises kun for aktivitetens medlemmer i appen; mails og kalender indeholder ingen telefonnumre. Antal åbne ønsker pr. bruger er begrænset (30).

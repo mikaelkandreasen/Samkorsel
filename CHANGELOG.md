@@ -5,6 +5,13 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-11
+
+### Tilføjet
+- **Vi henter hinanden:** ny side, hvor voksne kan ønske kørsel fra A til B på en dato og et tidspunkt, evt. som tur/retur (to ben, der kan tages af hver sin chauffør). Andre medlemmer kan *tage turen* og senere *frigive* den igen; ønsker kan slettes (begge ben eller kun ét), og administratorer kan slette alle.
+- **Abonnement:** man kan abonnere på mail, når nogen ønsker en tur i aktiviteten, og når en tur mister sin chauffør. Mails indeholder aldrig telefonnumre.
+- Egne ønsker og turer man kører vises i kalender-feedet. Forlader man aktiviteten, aflyses ens ønsker, og ture man skulle køre, åbnes igen med besked. Ture slettes automatisk 30 dage efter datoen.
+
 ## [1.6.0] - 2026-12-11
 
 ### Tilføjet

@@ -198,6 +198,30 @@ CREATE TABLE IF NOT EXISTS calendar_tokens (
 );
 -- Sendte påmindelser (så ingen får samme mail to gange)
 CREATE TABLE IF NOT EXISTS reminders_sent (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
+-- "Vi henter hinanden": voksne beder om kørsel fra A til B. Tur/retur er to ben med samme pair_id; hvert ben kan tages af hver sin chauffør
+CREATE TABLE IF NOT EXISTS lifts (
+    id        INTEGER PRIMARY KEY,
+    team_id   INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    pair_id   TEXT NOT NULL,
+    leg       TEXT NOT NULL CHECK (leg IN ('ud','retur')),
+    user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    origin    TEXT NOT NULL,
+    dest      TEXT NOT NULL,
+    date      TEXT NOT NULL,
+    time      TEXT NOT NULL,
+    pax       INTEGER NOT NULL DEFAULT 1 CHECK (pax BETWEEN 1 AND 6),
+    note      TEXT NOT NULL DEFAULT '',
+    driver_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    status    TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','cancelled')),
+    created   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS lifts_team ON lifts(team_id, date);
+-- Abonnement: besked på mail, når en ny tur ønskes i aktiviteten
+CREATE TABLE IF NOT EXISTS lift_subs (
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (team_id, user_id)
+);
 """
 
 
@@ -822,6 +846,7 @@ def r_member_remove(ctx, tid, uid):
                                               (int(tid), uid, cur_week()))]
     cancel_cars(ctx, ids, "chaufføren forlod aktiviteten")
     ctx.conn.execute("DELETE FROM cars WHERE team_id=? AND user_id=?", (int(tid), uid))
+    lifts_member_left(ctx, tid, uid)
     audit(ctx, tid, "medlem_fjernet", f"bruger {uid}")
     return {"ok": True}
 
@@ -1105,6 +1130,178 @@ def r_freeze(ctx, tid):
         ctx.mails.append((u["email"], f"Samkørsel: planen for {team['name']} er {'frosset' if freeze else 'åbnet'}",
                           f"Hej\n\n{team['name']}: {txt}\n\n{BASE_URL}/\n"))
     return {"ok": True}
+
+
+# ---------- "Vi henter hinanden": voksenture ----------
+def clean_place(v, label):
+    t = " ".join(str(v or "").split())
+    if not t:
+        raise ApiError(400, f"{label} mangler")
+    if len(t) > 80:
+        raise ApiError(400, f"{label} er for langt")
+    return t
+
+
+def lift_date(v, label="Dato"):
+    try:
+        d = dt.date.fromisoformat(str(v or ""))
+    except ValueError:
+        raise ApiError(400, f"{label}: skriv datoen som åååå-mm-dd") from None
+    if d < today():
+        raise ApiError(400, f"{label} ligger i fortiden")
+    if d > today() + dt.timedelta(days=400):
+        raise ApiError(400, f"{label} ligger for langt ude i fremtiden")
+    return d
+
+
+def lift_row(ctx, tid, lid):
+    r = ctx.conn.execute("SELECT * FROM lifts WHERE id=? AND team_id=?", (int(lid), int(tid))).fetchone()
+    if not r:
+        raise ApiError(404, "Turen findes ikke")
+    return r
+
+
+def lift_text(r):
+    return f"{r['origin']} → {r['dest']}, {dt.date.fromisoformat(r['date']).strftime('%d.%m.%Y')} kl. {r['time']}" + (f", {r['pax']} personer" if r["pax"] > 1 else "")
+
+
+def lift_mail(ctx, user_id, subject, body):
+    u = ctx.conn.execute("SELECT email FROM users WHERE id=? AND active=1", (user_id,)).fetchone()
+    if u:
+        ctx.mails.append((u["email"], subject, body))  # aldrig telefonnumre i mails
+
+
+def lift_subscribers(ctx, tid, exclude):
+    return [r["user_id"] for r in ctx.conn.execute(
+        "SELECT s.user_id FROM lift_subs s JOIN memberships m ON m.team_id=s.team_id AND m.user_id=s.user_id WHERE s.team_id=?", (int(tid),))
+        if r["user_id"] != exclude]
+
+
+def r_lifts(ctx, tid):
+    team, _ = need_member(ctx, tid)
+    users = {r["id"]: r for r in ctx.conn.execute("SELECT id,name,email,phone FROM users")}
+    uinfo = lambda i: ({"id": i, "name": users[i]["name"] or users[i]["email"], "phone": users[i]["phone"]} if i in users else None)  # noqa: E731
+    rows = ctx.conn.execute("SELECT * FROM lifts WHERE team_id=? AND status='open' AND date>=? ORDER BY date,time,id",
+                            (team["id"], today().isoformat())).fetchall()
+    sub = ctx.conn.execute("SELECT 1 FROM lift_subs WHERE team_id=? AND user_id=?", (team["id"], ctx.user["id"])).fetchone()
+    return {"subscribed": bool(sub), "lifts": [
+        {"id": r["id"], "pair": r["pair_id"], "leg": r["leg"], "origin": r["origin"], "dest": r["dest"], "date": r["date"], "time": r["time"],
+         "pax": r["pax"], "note": r["note"], "requester": uinfo(r["user_id"]), "driver": uinfo(r["driver_id"]) if r["driver_id"] else None}
+        for r in rows]}
+
+
+def r_lift_create(ctx, tid):
+    team, _ = need_member(ctx, tid)
+    b = ctx.body
+    origin, dest = clean_place(b.get("origin"), "Fra"), clean_place(b.get("dest"), "Til")
+    d = lift_date(b.get("date"))
+    t = clean_time(b.get("time"))
+    if not t:
+        raise ApiError(400, "Skriv tidspunktet som tt:mm, fx 17:00")
+    pax = as_int(b.get("pax") or 1, "Antal personer", 1, 6)
+    note = " ".join(str(b.get("note", "")).split())[:200]
+    legs = [("ud", origin, dest, d, t)]
+    rt = clean_time(b.get("return_time"))
+    if rt:
+        rd = lift_date(b.get("return_date") or d.isoformat(), "Returdato")
+        if (rd, rt) <= (d, t):
+            raise ApiError(400, "Returen skal ligge efter udturen")
+        legs.append(("retur", dest, origin, rd, rt))
+    n_open = ctx.conn.execute("SELECT COUNT(*) FROM lifts WHERE team_id=? AND user_id=? AND status='open' AND date>=?",
+                              (team["id"], ctx.user["id"], today().isoformat())).fetchone()[0]
+    if n_open + len(legs) > 30:
+        raise ApiError(400, "Du har for mange åbne ønsker – slet nogle først")
+    pair = secrets.token_hex(6)
+    who = ctx.user["name"] or ctx.user["email"]
+    lines = []
+    for leg, o, de, dd, tt in legs:
+        ctx.conn.execute("INSERT INTO lifts(team_id,pair_id,leg,user_id,origin,dest,date,time,pax,note,created) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                         (team["id"], pair, leg, ctx.user["id"], o, de, dd.isoformat(), tt, pax, note, now()))
+        lines.append(f"{'Udtur' if leg == 'ud' else 'Retur'}: {o} → {de}, {dd.strftime('%d.%m.%Y')} kl. {tt}")
+    audit(ctx, tid, "tur_ønsket", f"{origin} → {dest}, {d.isoformat()} {t}" + (" (tur/retur)" if rt else ""))
+    for uid in lift_subscribers(ctx, tid, ctx.user["id"]):
+        lift_mail(ctx, uid, f"Samkørsel: {who} ønsker kørsel ({team['name']})",
+                  f"Hej\n\n{who} ønsker at blive kørt:\n" + "\n".join(lines) + (f"\n{note}" if note else "") +
+                  f"\n\nKan du tage turen? Det kan du under «Vi henter hinanden»: {BASE_URL}/\n\n(Du får denne mail, fordi du abonnerer på nye ture. Du kan slå det fra under «Vi henter hinanden».)\n")
+    return {"ok": True, "legs": len(legs)}
+
+
+def r_lift_take(ctx, tid, lid):
+    team, _ = need_member(ctx, tid)
+    r = lift_row(ctx, tid, lid)
+    if r["status"] != "open":
+        raise ApiError(409, "Turen er aflyst")
+    if r["user_id"] == ctx.user["id"]:
+        raise ApiError(400, "Du kan ikke tage din egen tur")
+    if dt.date.fromisoformat(r["date"]) < today():
+        raise ApiError(400, "Turen ligger i fortiden")
+    cur = ctx.conn.execute("UPDATE lifts SET driver_id=? WHERE id=? AND driver_id IS NULL AND status='open'", (ctx.user["id"], r["id"]))
+    if cur.rowcount != 1:
+        raise ApiError(409, "Nogen nåede at tage turen først")
+    who = ctx.user["name"] or ctx.user["email"]
+    audit(ctx, tid, "tur_taget", lift_text(r))
+    lift_mail(ctx, r["user_id"], f"Samkørsel: {who} kører dig ({team['name']})",
+              f"Hej\n\n{who} har taget din tur: {lift_text(r)}.\n\nSe kontaktoplysninger i appen: {BASE_URL}/\n")
+    return {"ok": True}
+
+
+def r_lift_release(ctx, tid, lid):
+    team, _ = need_member(ctx, tid)
+    r = lift_row(ctx, tid, lid)
+    if r["driver_id"] != ctx.user["id"]:
+        raise ApiError(403, "Det er ikke din tur")
+    ctx.conn.execute("UPDATE lifts SET driver_id=NULL WHERE id=?", (r["id"],))
+    who = ctx.user["name"] or ctx.user["email"]
+    audit(ctx, tid, "tur_frigivet", lift_text(r))
+    lift_mail(ctx, r["user_id"], f"Samkørsel: {who} kan alligevel ikke køre dig ({team['name']})",
+              f"Hej\n\n{who} kan alligevel ikke tage turen {lift_text(r)}. Den er åben igen, så en anden kan tage den.\n\n{BASE_URL}/\n")
+    for uid in lift_subscribers(ctx, tid, r["user_id"]):
+        if uid != ctx.user["id"]:
+            lift_mail(ctx, uid, f"Samkørsel: en tur mangler chauffør ({team['name']})",
+                      f"Hej\n\nTuren {lift_text(r)} har igen brug for en chauffør.\n\n{BASE_URL}/\n")
+    return {"ok": True}
+
+
+def r_lift_cancel(ctx, tid, lid):
+    team, role = need_member(ctx, tid)
+    r = lift_row(ctx, tid, lid)
+    if r["user_id"] != ctx.user["id"] and role != "admin":
+        raise ApiError(403, "Kun den, der ønsker turen, eller en administrator kan slette den")
+    rows = [r]
+    if ctx.query.get("pair") == "1":
+        rows = ctx.conn.execute("SELECT * FROM lifts WHERE team_id=? AND pair_id=? AND status='open'", (team["id"], r["pair_id"])).fetchall()
+    who = ctx.user["name"] or ctx.user["email"]
+    for x in rows:
+        ctx.conn.execute("UPDATE lifts SET status='cancelled' WHERE id=?", (x["id"],))
+        audit(ctx, tid, "tur_aflyst", lift_text(x))
+        if x["driver_id"] and x["driver_id"] != ctx.user["id"]:
+            lift_mail(ctx, x["driver_id"], f"Samkørsel: en tur du skulle køre er aflyst ({team['name']})",
+                      f"Hej\n\n{who} har aflyst turen {lift_text(x)}. Du skal ikke længere køre den.\n\n{BASE_URL}/\n")
+    return {"ok": True, "cancelled": len(rows)}
+
+
+def r_lift_subscribe(ctx, tid):
+    team, _ = need_member(ctx, tid)
+    if ctx.body.get("subscribed"):
+        ctx.conn.execute("INSERT OR IGNORE INTO lift_subs(team_id,user_id) VALUES (?,?)", (team["id"], ctx.user["id"]))
+    else:
+        ctx.conn.execute("DELETE FROM lift_subs WHERE team_id=? AND user_id=?", (team["id"], ctx.user["id"]))
+    return {"ok": True}
+
+
+def lifts_member_left(ctx, tid, uid):
+    """Et medlem forlader aktiviteten: egne ønsker aflyses, og ture medlemmet skulle køre, åbnes igen (med besked)."""
+    ctx.conn.execute("DELETE FROM lift_subs WHERE team_id=? AND user_id=?", (int(tid), uid))
+    for x in ctx.conn.execute("SELECT * FROM lifts WHERE team_id=? AND status='open' AND date>=? AND (user_id=? OR driver_id=?)",
+                              (int(tid), today().isoformat(), uid, uid)).fetchall():
+        if x["user_id"] == uid:
+            ctx.conn.execute("UPDATE lifts SET status='cancelled' WHERE id=?", (x["id"],))
+            if x["driver_id"]:
+                lift_mail(ctx, x["driver_id"], "Samkørsel: en tur du skulle køre er aflyst", f"Hej\n\nTuren {lift_text(x)} er aflyst.\n\n{BASE_URL}/\n")
+        else:
+            ctx.conn.execute("UPDATE lifts SET driver_id=NULL WHERE id=?", (x["id"],))
+            lift_mail(ctx, x["user_id"], "Samkørsel: din tur mangler igen chauffør",
+                      f"Hej\n\nChaufføren til {lift_text(x)} er ikke længere med i aktiviteten. Turen er åben igen.\n\n{BASE_URL}/\n")
 
 
 def team_maps(conn, team_id):
@@ -1517,6 +1714,20 @@ def build_ics(conn, user, today_=None):
             lines += [f"DTSTART;VALUE=DATE:{d.strftime('%Y%m%d')}", f"DTEND;VALUE=DATE:{(d + dt.timedelta(days=1)).strftime('%Y%m%d')}"]
         lines += ["END:VEVENT"]
         count += 1
+    for x in conn.execute("SELECT l.*, t.name AS tname, ru.name AS rname, du.name AS dname FROM lifts l JOIN teams t ON t.id=l.team_id "
+                          "JOIN users ru ON ru.id=l.user_id LEFT JOIN users du ON du.id=l.driver_id "
+                          "WHERE l.status='open' AND t.archived_at='' AND l.date>=? AND l.date<=? AND (l.user_id=? OR l.driver_id=?) ORDER BY l.date,l.time",
+                          (first.isoformat(), (today_ + dt.timedelta(weeks=8)).isoformat(), user["id"], user["id"])):
+        if x["driver_id"] == user["id"]:
+            summ, desc = f"Kører {x['rname']}: {x['origin']} → {x['dest']}", f"Du kører {x['rname']} ({x['tname']}), {x['pax']} person(er)"
+        else:
+            who = f"med {x['dname']}" if x["dname"] else "(mangler chauffør)"
+            summ, desc = f"Kørsel {who}: {x['origin']} → {x['dest']}", f"{x['origin']} → {x['dest']} {who} ({x['tname']})"
+        start = dt.datetime.combine(dt.date.fromisoformat(x["date"]), dt.time(int(x["time"][:2]), int(x["time"][3:])))
+        lines += ["BEGIN:VEVENT", f"UID:lift{x['id']}-u{user['id']}@samkorsel", f"DTSTAMP:{stamp}", f"SUMMARY:{ics_text(summ)}",
+                  f"DESCRIPTION:{ics_text(desc)}", f"DTSTART:{start.strftime('%Y%m%dT%H%M%S')}",
+                  f"DTEND:{(start + dt.timedelta(minutes=30)).strftime('%Y%m%dT%H%M%S')}", "END:VEVENT"]
+        count += 1
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n", count
 
@@ -1796,6 +2007,12 @@ ROUTES = [
     _R("POST", r"/api/teams/(\d+)/copy-season", r_copy_season),
     _R("POST", r"/api/teams/(\d+)/absence", r_absence),
     _R("POST", r"/api/teams/(\d+)/freeze", r_freeze),
+    _R("GET", r"/api/teams/(\d+)/lifts", r_lifts),
+    _R("POST", r"/api/teams/(\d+)/lifts", r_lift_create),
+    _R("POST", r"/api/teams/(\d+)/lifts/subscribe", r_lift_subscribe),
+    _R("POST", r"/api/teams/(\d+)/lifts/(\d+)/take", r_lift_take),
+    _R("POST", r"/api/teams/(\d+)/lifts/(\d+)/release", r_lift_release),
+    _R("DELETE", r"/api/teams/(\d+)/lifts/(\d+)", r_lift_cancel),
     _R("POST", r"/api/teams/(\d+)/children/(\d+)/seat", r_child_seat),
     _R("POST", r"/api/calendar", r_calendar_token),
     _R("DELETE", r"/api/calendar", r_calendar_revoke),
@@ -2017,6 +2234,7 @@ def purge_expired():
                 conn.execute("DELETE FROM teams WHERE id=?", (t["id"],))
                 n += 1
                 print(f"Slettede arkiveret aktivitet «{t['name']}» (opbevaringsfristen på {RETENTION_DAYS} dage er udløbet)", flush=True)
+        conn.execute("DELETE FROM lifts WHERE date<?", ((today() - dt.timedelta(days=30)).isoformat(),))
         conn.execute("DELETE FROM audit WHERE at<?", (now() - AUDIT_KEEP_DAYS * 86400,))
         conn.execute("DELETE FROM sessions WHERE expires_at<?", (now(),))
         conn.execute("DELETE FROM tokens WHERE expires_at<?", (now() - 86400,))

@@ -1271,3 +1271,107 @@ class ExtraFeatureTests(unittest.TestCase):
         self.assertEqual(len(self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")["cars"]), 1)  # den gamle er uberørt
         # forælderens kobling til barnet følger med
         self.assertEqual(len([c for c in self.p.ok("GET", f"/api/teams/{new}/week/2027-W40")["children"] if c["parents"]]), 1)
+
+
+class LiftTests(unittest.TestCase):
+    """«Vi henter hinanden»: voksne ønsker kørsel A→B (evt. tur/retur), andre tager turen."""
+
+    def setUp(self):
+        server._hits.clear()
+        self.admin = admin_client()
+        self.t = new_team(self.admin)
+        self.a, self.aid = new_user(self.admin, self.t)
+        self.b, self.bid = new_user(self.admin, self.t)
+        self.c, self.cid = new_user(self.admin, self.t)
+        self.day = (server.today() + server.dt.timedelta(days=3)).isoformat()
+        self.body = {"origin": "Virring", "dest": "Aarhus H", "date": self.day, "time": "17:00", "pax": 2}
+
+    def lifts(self, who):
+        return who.ok("GET", f"/api/teams/{self.t}/lifts")["lifts"]
+
+    def test_round_trip_creates_two_legs_with_swapped_places(self):
+        self.a.ok("POST", f"/api/teams/{self.t}/lifts", {**self.body, "return_time": "22:30"})
+        legs = self.lifts(self.b)
+        self.assertEqual([(x["leg"], x["origin"], x["dest"], x["time"]) for x in legs],
+                         [("ud", "Virring", "Aarhus H", "17:00"), ("retur", "Aarhus H", "Virring", "22:30")])
+        self.assertEqual(legs[0]["pair"], legs[1]["pair"])
+        self.assertEqual(legs[0]["requester"]["id"], self.aid)
+
+    def test_validation(self):
+        url = f"/api/teams/{self.t}/lifts"
+        yesterday = (server.today() - server.dt.timedelta(days=1)).isoformat()
+        for bad in ({"date": yesterday}, {"time": ""}, {"time": "25:99"}, {"origin": ""}, {"dest": "x" * 81}, {"pax": 9}, {"date": "i morgen"},
+                    {"return_time": "16:00"}):  # retur før udtur samme dag
+            self.assertEqual(self.a.code("POST", url, {**self.body, **bad}), 400, bad)
+        self.assertEqual(self.a.code("POST", url, self.body), 200)
+        outsider, _ = new_user(self.admin, new_team(self.admin))
+        self.assertEqual(outsider.code("POST", url, self.body), 404)
+        self.assertEqual(outsider.code("GET", url), 404)
+
+    def test_take_release_and_conflicts(self):
+        self.a.ok("POST", f"/api/teams/{self.t}/lifts", self.body)
+        lid = self.lifts(self.a)[0]["id"]
+        base = f"/api/teams/{self.t}/lifts/{lid}"
+        self.assertEqual(self.a.code("POST", base + "/take", {}), 400)  # egen tur
+        with Recorder() as rec:
+            self.b.ok("POST", base + "/take", {})
+        self.assertEqual([m[0] for m in rec.sent], [parent_email(self.admin, self.aid)])
+        self.assertNotIn("12 34 56 78", rec.sent[0][2])
+        self.assertEqual(self.c.code("POST", base + "/take", {}), 409)  # allerede taget
+        self.assertEqual(self.lifts(self.c)[0]["driver"]["id"], self.bid)
+        self.assertEqual(self.c.code("POST", base + "/release", {}), 403)
+        with Recorder() as rec:
+            self.b.ok("POST", base + "/release", {})
+        self.assertEqual([m[0] for m in rec.sent], [parent_email(self.admin, self.aid)])
+        self.assertIsNone(self.lifts(self.c)[0]["driver"])
+
+    def test_subscribers_get_mail_for_new_requests_only_if_subscribed(self):
+        self.c.ok("POST", f"/api/teams/{self.t}/lifts/subscribe", {"subscribed": True})
+        self.a.ok("POST", f"/api/teams/{self.t}/lifts/subscribe", {"subscribed": True})
+        with Recorder() as rec:
+            self.a.ok("POST", f"/api/teams/{self.t}/lifts", self.body)
+        self.assertEqual([m[0] for m in rec.sent], [parent_email(self.admin, self.cid)])  # ikke anmoderen selv, ikke b
+        self.assertIn("Virring → Aarhus H", rec.sent[0][2])
+        self.assertTrue(self.c.ok("GET", f"/api/teams/{self.t}/lifts")["subscribed"])
+        self.c.ok("POST", f"/api/teams/{self.t}/lifts/subscribe", {"subscribed": False})
+        with Recorder() as rec:
+            self.a.ok("POST", f"/api/teams/{self.t}/lifts", self.body)
+        self.assertEqual(rec.sent, [])
+
+    def test_cancel_rules_and_pair_and_driver_notice(self):
+        self.a.ok("POST", f"/api/teams/{self.t}/lifts", {**self.body, "return_time": "22:30"})
+        ud, retur = self.lifts(self.a)
+        self.b.ok("POST", f"/api/teams/{self.t}/lifts/{ud['id']}/take", {})
+        self.assertEqual(self.c.code("DELETE", f"/api/teams/{self.t}/lifts/{ud['id']}"), 403)
+        with Recorder() as rec:
+            self.assertEqual(self.a.ok("DELETE", f"/api/teams/{self.t}/lifts/{ud['id']}?pair=1")["cancelled"], 2)
+        self.assertEqual([m[0] for m in rec.sent], [parent_email(self.admin, self.bid)])
+        self.assertEqual(self.lifts(self.a), [])
+        self.assertEqual(self.a.code("POST", f"/api/teams/{self.t}/lifts/{retur['id']}/take", {}), 409)  # aflyst
+        self.a.ok("POST", f"/api/teams/{self.t}/lifts", self.body)
+        self.admin.ok("DELETE", f"/api/teams/{self.t}/lifts/{self.lifts(self.a)[0]['id']}")  # administrator må slette
+
+    def test_leaving_member_releases_and_cancels(self):
+        self.a.ok("POST", f"/api/teams/{self.t}/lifts", self.body)
+        mine = self.lifts(self.a)[0]["id"]
+        self.b.ok("POST", f"/api/teams/{self.t}/lifts", {**self.body, "origin": "Skanderborg"})
+        theirs = next(x for x in self.lifts(self.a) if x["origin"] == "Skanderborg")["id"]
+        self.a.ok("POST", f"/api/teams/{self.t}/lifts/{theirs}/take", {})
+        self.c.ok("POST", f"/api/teams/{self.t}/lifts/{mine}/take", {})
+        self.admin.ok("DELETE", f"/api/teams/{self.t}/members/{self.aid}")
+        left = self.lifts(self.admin)
+        self.assertEqual([x["origin"] for x in left], ["Skanderborg"])  # a's ønske er væk
+        self.assertIsNone(left[0]["driver"])  # a's chaufførtur er åben igen
+
+    def test_calendar_contains_lifts_for_both_sides(self):
+        self.a.ok("POST", f"/api/teams/{self.t}/lifts", self.body)
+        self.b.ok("POST", f"/api/teams/{self.t}/lifts/{self.lifts(self.a)[0]['id']}/take", {})
+        with closing(server.db()) as c:
+            a_ics = server.build_ics(c, c.execute("SELECT * FROM users WHERE id=?", (self.aid,)).fetchone())[0]
+            b_ics = server.build_ics(c, c.execute("SELECT * FROM users WHERE id=?", (self.bid,)).fetchone())[0]
+            c_ics = server.build_ics(c, c.execute("SELECT * FROM users WHERE id=?", (self.cid,)).fetchone())[0]
+        self.assertIn("Kørsel med Bruger", a_ics)
+        self.assertIn("T170000", a_ics)
+        self.assertIn("Kører", b_ics)
+        self.assertNotIn("VEVENT", c_ics)
+        self.assertNotIn("12 34 56 78", a_ics + b_ics)

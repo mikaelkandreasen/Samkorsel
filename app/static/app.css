@@ -200,3 +200,10 @@ header .appname{font-family:var(--serif);font-size:1.15rem;color:var(--gold);mar
 /* v1.6.0 */
 textarea{width:100%;font:inherit;padding:.5rem .6rem;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--text)}
 .kidflags{align-items:center;gap:.4rem 1rem;flex-wrap:wrap;margin:.3rem 0}
+
+/* v1.7.0: Vi henter hinanden */
+.liftgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:.8rem;margin-bottom:1rem}
+.lift{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--gold,#C9A66B);border-radius:4px;padding:.7rem .8rem}
+.lift.open{border-left-color:var(--warn)}
+.lift.taken{border-left-color:var(--ok,#2e7d4f)}
+[hidden]{display:none!important}
