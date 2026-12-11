@@ -8,7 +8,9 @@ const RSTATUS = [['picked', 'Hentet'], ['delivered', 'Afleveret'], ['noshow', 'M
 const RMARK = {picked: '● hentet', delivered: '✓ afleveret', noshow: '✕ mødte ikke op'};
 const LOGTXT = {bil_oprettet: 'Bil oprettet', bil_aflyst: 'Bil aflyst', barn_i_bil: 'Barn i bil', barn_ud_af_bil: 'Barn ud af bil', status: 'Status',
   fordelt: 'Fordelt automatisk', indstillinger: 'Indstillinger', rolle: 'Rolle ændret', børn_tilføjet: 'Børn tilføjet', barn_fjernet: 'Barn fjernet',
-  medlem_fjernet: 'Medlem fjernet', arkiveret: 'Arkiveret', gendannet: 'Gendannet'};
+  medlem_fjernet: 'Medlem fjernet', arkiveret: 'Arkiveret', gendannet: 'Gendannet', frosset: 'Plan frosset', åbnet: 'Plan åbnet',
+  frossen_ændring: 'Ændring i frossen plan', fravær: 'Fravær meldt', fravær_fjernet: 'Fravær fjernet', masseinvitation: 'Masseinvitation',
+  eksport: 'Eksport', kopieret_fra: 'Kopieret fra tidligere aktivitet'};
 const THEME_LABEL = {system: 'Automatisk', light: 'Lys', dark: 'Mørk'};
 const THEME_ICON = {system: '🖥️', light: '☀️', dark: '🌙'};
 const $ = s => document.querySelector(s);
@@ -36,11 +38,19 @@ function setTheme(mode){
   else { document.documentElement.dataset.theme = mode; store.set('sk_theme', mode); }
 }
 
-async function api(method, url, body){
+async function api(method, url, body, token){
+  // Frossen plan: serveren svarer 409 med en token. Brugeren skal bekræfte to gange, før ændringen gentages med tokenen.
+  if (token && method !== 'POST') url += (url.includes('?') ? '&' : '?') + 'confirm_frozen=' + encodeURIComponent(token);
+  if (token && method === 'POST') body = {...(body || {}), confirm_frozen: token};
   const res = await fetch(url, {method, credentials:'same-origin',
     headers: {'Content-Type':'application/json','X-Requested-With':'sk'},
     body: method === 'POST' ? JSON.stringify(body || {}) : undefined});
   const data = await res.json().catch(() => ({}));
+  if (res.status === 409 && data.frozen_token && !token){
+    if (!confirm('❄ Planen er frosset af aktivitetens administrator.\n\nVil du ændre den alligevel?')) throw new Error('Ændringen blev ikke gennemført');
+    if (!confirm('Bekræft endnu en gang: Alle forældre i aktiviteten får en besked om, hvad du ændrer. Fortsæt?')) throw new Error('Ændringen blev ikke gennemført');
+    return api(method, url, body, data.frozen_token);
+  }
   if (res.status === 401 && S.me){ S.me = null; S.view = 'login'; S.msg = 'Din session er udløbet. Log ind igen.'; render(); }
   if (!res.ok) throw new Error(data.error || 'Noget gik galt');
   return data;
@@ -258,6 +268,13 @@ function weekText(){
   return lines.join('\n');
 }
 
+function frozenHTML(D){
+  const ta = isTeamAdmin();
+  if (!D.team.frozen_at) return ta ? `<div class="btns"><button type="button" data-act="freeze" data-v="1" title="Planen kan stadig ændres, men kun med dobbelt bekræftelse, og alle får besked">❄ Frys planen</button></div>` : '';
+  const ch = (D.frozen_changes || []).map(c => `<li>${esc(new Date(c.at * 1000).toLocaleString('da-DK', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}))} · ${esc(c.actor)}: ${esc(c.detail)}</li>`).join('');
+  return `<div class="alert" role="status"><strong>❄ Planen er frosset</strong>${ta ? ` <button type="button" class="small" data-act="freeze" data-v="0">Åbn planen</button>` : ''}
+    <div class="hint">Ændringer kræver dobbelt bekræftelse, og alle forældre får besked om, hvad der er ændret.</div>${ch ? `<div class="hint">Ændringer efter frysning:</div><ul class="mylist">${ch}</ul>` : ''}</div>`;
+}
 function attentionHTML(){
   const list = (S.stats && S.stats.attention) || [];
   if (!list.length) return '';
@@ -299,6 +316,7 @@ function weekHTML(){
   }
   const rideKey = new Set(D.cars.flatMap(c => c.riders.map(r => `${r}-${c.day}-${c.dir}`)));
   const total = D.needs.length, got = D.needs.filter(n => rideKey.has(`${n.child_id}-${n.day}-${n.dir}`)).length, miss = total - got;
+  h += frozenHTML(D);
   h += attentionHTML();
   h += myOverview(D);
   h += `<div class="summary"><div class="stats">
@@ -331,6 +349,10 @@ function kidsAndCarsPanel(D){
     D.children.map(c => `<label class="check"><input type="checkbox" name="c${c.id}" ${isMine(c) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('') +
     `<button class="primary">Gem mine børn</button></form>`;
   const editable = D.children.filter(canEditChild);
+  if (editable.length && D.team.active) h += `<h4 class="sub">🧸 Autostol og fravær</h4><div class="hint">Børn med autostol/pude kan kun placeres i biler med ledige puder. Fravær gælder for hele den viste uge (uge ${wkNum(S.week)}).</div>` +
+    editable.map(c => `<div class="row kidflags"><strong>${esc(c.name)}</strong>
+      <label class="check"><input type="checkbox" data-act-change="seat" data-id="${c.id}" ${c.needs_seat ? 'checked' : ''}> autostol/pude</label>
+      <label class="check"><input type="checkbox" data-act-change="absent" data-id="${c.id}" ${(D.absent || []).includes(c.id) ? 'checked' : ''}> fraværende uge ${wkNum(S.week)}</label></div>`).join('');
   if (editable.length) h += `<div class="hint spaced">Fast behov for kørsel: vælg de dage og retninger, barnet normalt skal have kørsel. Nye børn starter med alle dage. Enkelte uger ændres i ugeplanen.</div>` +
     editable.map(c => needsForm(c, D)).join('');
   if (isTeamAdmin()) h += `<form class="form spaced" data-form="addchildren"><label>Tilføj børn – fornavn og efternavn (flere adskilles med komma)<input name="names" placeholder="Ida Nielsen, Agnes Holm" required></label><button class="primary">Tilføj børn</button></form>
@@ -339,10 +361,12 @@ function kidsAndCarsPanel(D){
     <div class="hint">Opret de biler, du kører med. Pladser = børn du kan have med ud over dig selv. Hver dag vælger du selv, hvor mange pladser du tilbyder.</div>`;
   h += S.vehicles.length ? S.vehicles.map(v => `<form class="row vehicle" data-form="vehicle" data-id="${v.id}">
       <label>Navn<input name="name" value="${esc(v.name)}" maxlength="40" required></label><label>Pladser<input name="capacity" type="number" min="1" max="8" value="${v.capacity}"></label>
+      <label>Autostole/puder<input name="seat_kits" type="number" min="0" max="8" value="${v.seat_kits || 0}"></label>
       <button class="primary">Gem</button><button type="button" class="danger" data-act="delvehicle" data-id="${v.id}" data-name="${esc(v.name)}">Slet</button></form>`).join('')
     : '<p class="muted">Du har ingen biler endnu.</p>';
   h += `<form class="row vehicle" data-form="vehicle"><label>Ny bil<input name="name" placeholder="fx Volvo V70" maxlength="40" required></label>
-      <label>Pladser<input name="capacity" type="number" min="1" max="8" value="4"></label><button class="primary">Tilføj bil</button></form>`;
+      <label>Pladser<input name="capacity" type="number" min="1" max="8" value="4"></label>
+      <label>Autostole/puder<input name="seat_kits" type="number" min="0" max="8" value="0"></label><button class="primary">Tilføj bil</button></form>`;
   return panel('p-kids', '🧒🚗 Børn og biler', h);
 }
 function membersPanel(D){
@@ -353,12 +377,18 @@ function membersPanel(D){
       <td class="r">${ta || m.id === S.me.id ? `<button type="button" class="x" title="${m.id === S.me.id ? 'Forlad aktiviteten' : 'Fjern fra aktiviteten'}" data-act="delmember" data-uid="${m.id}" data-self="${m.id === S.me.id ? 1 : 0}">✕</button>` : ''}</td></tr>`).join('') + `</table>`;
   if (ta) h += `<form class="form" data-form="invite"><div class="hint">Invitér en forælder – de får et link på mail til at oprette en adgangskode.</div>
     <div class="row"><label>E-mail<input name="email" type="email" required></label><label>Navn (valgfrit)<input name="name" maxlength="60"></label></div>
-    <div class="row"><label>Rolle<select name="role"><option value="member">Medlem</option><option value="admin">Aktivitetsadmin</option></select></label><button class="primary">Send invitation</button></div></form>${linkBox(S.link)}`;
+    <div class="row"><label>Rolle<select name="role"><option value="member">Medlem</option><option value="admin">Aktivitetsadmin</option></select></label><button class="primary">Send invitation</button></div></form>${linkBox(S.link)}
+    <form class="form" data-form="invitemany"><label>Invitér mange på én gang (e-mailadresser adskilt af komma eller linjeskift, højst 50)<textarea name="emails" rows="3" required></textarea></label>
+      <button class="primary">Send invitationer</button></form>${S.bulk ? bulkBox() : ''}`;
   return panel('p-members', `👥 Medlemmer (${D.members.length})`, h);
+}
+function bulkBox(){
+  return `<div class="linkbox"><strong>Resultat</strong><ul class="mylist">` + S.bulk.map(r => `<li>${esc(r.email)}: ${r.error ? '⚠ ' + esc(r.error) : r.emailed ? '✅ mail sendt' : 'mail kunne ikke sendes – link: ' + esc(r.link)}</li>`).join('') +
+    `</ul><button type="button" class="link" data-act="dismissbulk">Skjul</button></div>`;
 }
 function settingsPanel(D){
   const sole = D.team.weeks.length === 1;
-  const h = `<form class="form" data-form="teamsettings"><label>Aktivitetens navn<input name="name" value="${esc(D.team.name)}" maxlength="60" required></label>
+  let h = `<form class="form" data-form="teamsettings"><label>Aktivitetens navn<input name="name" value="${esc(D.team.name)}" maxlength="60" required></label>
     <div class="hint">Ugedage med samkørsel</div><div class="chips">` +
     DAYS.map((d, i) => `<label class="check"><input type="checkbox" name="d${i}" ${D.team.days.includes(i) ? 'checked' : ''}> ${d}</label>`).join('') +
     `</div><button class="primary">Gem</button></form>
@@ -374,6 +404,14 @@ function settingsPanel(D){
       : `<div class="callout">Aktiviteten har ingen valgte uger og kører derfor alle uger. Tilføj de uger, den skal køre.</div>`) +
     `<form class="row" data-form="addweeks"><label>År<input name="year" type="number" min="2000" max="2100" value="${wkYear(S.week)}" required></label>
       <label>Uger (fx 10-12, 15)<input name="weeks" placeholder="10-12, 15" required></label><button class="primary">Tilføj uger</button></form>`;
+  h += `<h4 class="sub">❄ Frysning</h4><div class="hint">Fryser du planen, kan den stadig ændres, men kun med dobbelt bekræftelse, og alle medlemmer får en mail om ændringen. Brug det fx når aktiviteten starter eller lukkes.</div>
+    <button type="button" data-act="freeze" data-v="${D.team.frozen_at ? 0 : 1}">${D.team.frozen_at ? 'Åbn planen' : '❄ Frys planen'}</button>
+    <h4 class="sub">📦 Eksport og næste sæson</h4><div class="hint">Eksporten er en CSV-fil med børn, forældre, biler og ture (åbnes i Excel).</div>
+    <button type="button" data-act="export">Download CSV</button>
+    <form class="form spaced" data-form="copyseason"><div class="hint">Opret en ny aktivitet med samme børn, medlemmer, dage og tider. Biler kopieres ikke.</div>
+      <label>Navn på ny aktivitet<input name="name" value="${esc(D.team.name)} – næste sæson" maxlength="60" required></label>
+      <div class="row"><label>År<input name="year" type="number" min="2000" max="2100" value="${wkYear(S.week) + 1}" required></label>
+      <label>Uger (fx 10-12, 15)<input name="weeks" placeholder="10-12, 15" required></label></div><button class="primary">Opret næste sæson</button></form>`;
   return panel('p-set', '⚙️ Aktivitetens indstillinger', h);
 }
 function statsPanel(){
@@ -405,6 +443,15 @@ function accountHTML(){
   <div class="card"><h2>Udseende</h2><label class="row"><span>Visning<select data-act-change="theme" aria-label="Udseende">${['system', 'light', 'dark'].map(m =>
       `<option value="${m}"${S.theme === m ? ' selected' : ''}>${THEME_ICON[m]} ${THEME_LABEL[m]}</option>`).join('')}</select></span></label>
     <p class="hint">Automatisk følger din enheds indstilling. Valget gemmes i denne browser.</p></div>
+  <div class="card"><h2>Påmindelser og kalender</h2>
+    <label class="check"><input type="checkbox" data-act-change="remind" ${S.me.remind ? 'checked' : ''}> Send mig en mail aftenen før, når jeg eller mit barn skal køre, eller en kørsel mangler chauffør</label>
+    <p class="hint">Vigtige mails om aflysninger og børn, der ikke mødte op, kan ikke slås fra.</p>
+    <p>${S.me.calendar ? 'Du har et kalenderlink (det vises kun, når det oprettes).' : 'Du har ikke noget kalenderlink.'}</p>
+    ${S.calUrl ? `<div class="linkbox"><div>Føj dette link til din kalender (abonnement). Gem det nu – det vises ikke igen:</div><div>${esc(S.calUrl)}</div>
+      <div><button type="button" data-act="copy" data-text="${esc(S.calUrl)}">Kopiér link</button></div></div>` : ''}
+    <div class="btns"><button type="button" class="primary" data-act="calmake">${S.me.calendar ? 'Nyt kalenderlink (det gamle stopper)' : 'Opret kalenderlink'}</button>
+    ${S.me.calendar ? '<button type="button" data-act="calrevoke">Slet kalenderlink</button>' : ''}</div>
+    <p class="hint">Kalenderen viser kun de ture, du kører, og dine børns ture – uden telefonnumre og børnenavne. Alle med linket kan se den, så del det ikke.</p></div>
   <div class="card"><h2>Børn og biler</h2><p class="hint">Dine børn og biler opretter du én gang i sidebjælken i ugeplanen.</p>
     <button type="button" class="primary" data-act="gocars">Gå til børn og biler</button></div>
   <div class="card"><h2>Skift adgangskode</h2><form class="form" data-form="password">
@@ -538,6 +585,15 @@ document.addEventListener('click', e => {
     case 'rstatus': return act(() => api('POST', `/api/teams/${t}/cars/${d.car}/riders/${d.child}/status`, {status: d.status}));
     case 'archive': if (d.v === '0' || confirmed('Arkivér aktiviteten? Den skjules for alle medlemmer og slettes automatisk efter opbevaringsfristen.'))
       act(() => api('POST', `/api/admin/teams/${d.id}/archive`, {archived: d.v === '1'}), d.v === '1' ? 'Arkiveret' : 'Gendannet'); return;
+    case 'freeze': return act(() => api('POST', `/api/teams/${t}/freeze`, {frozen: d.v === '1'}), d.v === '1' ? 'Planen er frosset – medlemmerne har fået besked' : 'Planen er åbnet');
+    case 'dismissbulk': S.bulk = null; return render();
+    case 'calmake': return act(async () => { S.calUrl = (await api('POST', '/api/calendar', {})).url; }, 'Kalenderlink oprettet');
+    case 'calrevoke': if (confirmed('Slet kalenderlinket? Kalendere, der abonnerer på det, holder op med at virke.')) act(async () => { await api('DELETE', '/api/calendar'); S.calUrl = null; }); return;
+    case 'export': return act(async () => {
+      const r = await api('GET', `/api/teams/${t}/export`);
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['\ufeff' + r.csv], {type: 'text/csv;charset=utf-8'}));
+      a.download = r.filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
     case 'noneed': return act(() => api('POST', `/api/teams/${t}/needs`, {child_id: +d.child, week: S.week, day: +d.day, dir: d.dir, needed: false}));
     case 'copyweek': return navigator.clipboard.writeText(weekText()).then(() => toast('Ugens plan er kopieret – indsæt den fx i jeres beskedgruppe', true), () => toast('Kunne ikke kopiere'));
     case 'copyprev': return act(async () => {
@@ -580,6 +636,12 @@ document.addEventListener('change', e => {
   const el = e.target;
   if (el.dataset.actChange === 'team'){ S.teamId = +el.value; S.week = smartWeek(teamWeeks()); return act(() => Promise.resolve()); }
   if (el.dataset.actChange === 'role') return act(() => api('POST', `/api/teams/${S.teamId}/members/${el.dataset.uid}`, {role: el.value}));
+  if (el.dataset.actChange === 'seat') return act(() => api('POST', `/api/teams/${S.teamId}/children/${el.dataset.id}/seat`, {needs_seat: el.checked}), 'Gemt');
+  if (el.dataset.actChange === 'absent') return act(async () => {
+    const r = await api('POST', `/api/teams/${S.teamId}/absence`, {child_id: +el.dataset.id, week: S.week, absent: el.checked});
+    if (r.removed) toast(`Taget ud af ${r.removed} bil${r.removed > 1 ? 'er' : ''} – chaufførerne har fået besked`, true);
+  });
+  if (el.dataset.actChange === 'remind') return act(() => api('POST', '/api/account', {name: S.me.name, phone: S.me.phone, remind: el.checked}), 'Gemt');
   if (el.dataset.actChange === 'theme'){ setTheme(el.value); return render(); }
   if (el.name === 'vehicle' && el.form && el.form.dataset.form === 'addcar'){
     const cap = +el.selectedOptions[0].dataset.cap, seats = el.form.elements.seats;
@@ -629,10 +691,19 @@ document.addEventListener('submit', async e => {
     }
     case 'addchildren': return act(() => api('POST', `/api/teams/${t}/children`, {names: v.names}));
     case 'invite': return act(async () => { S.link = {...await api('POST', `/api/teams/${t}/invite`, v), email: v.email}; });
+    case 'invitemany': return act(async () => { S.bulk = (await api('POST', `/api/teams/${t}/invite-many`, {emails: v.emails, role: 'member'})).results; });
+    case 'copyseason': {
+      let weeks;
+      try { weeks = parseWeekInput(v.year, v.weeks); } catch(err){ return toast(err.message); }
+      return act(async () => {
+        const r = await api('POST', `/api/teams/${t}/copy-season`, {name: v.name, weeks});
+        await loadMe(); S.teamId = r.id; S.week = smartWeek(teamWeeks());
+      }, 'Ny aktivitet oprettet – børn og medlemmer er kopieret');
+    }
     case 'teamsettings': return act(() => api('POST', `/api/teams/${t}`, {name: v.name,
       days: DAYS.map((_, i) => i).filter(i => 'd' + i in v)}), 'Gemt');
     case 'account': return act(() => api('POST', '/api/account', {name: v.name, phone: v.phone}), 'Gemt');
-    case 'vehicle': return act(() => api('POST', '/api/vehicles', {id: d.id || undefined, name: v.name, capacity: v.capacity}), d.id ? 'Gemt' : 'Bil oprettet');
+    case 'vehicle': return act(() => api('POST', '/api/vehicles', {id: d.id || undefined, name: v.name, capacity: v.capacity, seat_kits: v.seat_kits}), d.id ? 'Gemt' : 'Bil oprettet');
     case 'password': return act(async () => { await api('POST', '/api/password', {current: v.current, new: v.new}); f.reset(); }, 'Adgangskode skiftet');
     case 'newteam': {
       let weeks;

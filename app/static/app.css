@@ -196,3 +196,7 @@ header .appname{font-family:var(--serif);font-size:1.15rem;color:var(--gold);mar
 .car-head .pill{font-size:.7rem}
 .tiles{display:flex;flex-wrap:wrap;gap:.5rem;margin:.3rem 0 .8rem}
 .tiles .stat{min-width:5.5rem;flex:1 1 5.5rem}
+
+/* v1.6.0 */
+textarea{width:100%;font:inherit;padding:.5rem .6rem;border:1px solid var(--line);border-radius:4px;background:var(--card);color:var(--text)}
+.kidflags{align-items:center;gap:.4rem 1rem;flex-wrap:wrap;margin:.3rem 0}

@@ -41,3 +41,8 @@ Kun den nyeste udgivelse får sikkerhedsrettelser.
 
 Appen indeholder børns fulde navne samt forældres navn, e-mail og telefonnummer. Den, der driver en instans, er dataansvarlig og skal selv
 sikre grundlag, information til de registrerede og sletning efter behov. Sletter man en aktivitet eller en bruger, slettes de tilknyttede data. Arkivér aktiviteter, når sæsonen er slut; arkiverede aktiviteter slettes automatisk efter opbevaringsfristen.
+
+
+## Kalenderlink og frysning (1.6.0)
+
+Kalenderlinket er en hemmelighed: hvem som helst med linket kan se brugerens kørsler og børnenes fornavne (ikke telefonnumre). Kun en hash gemmes, og linket kan nulstilles eller slettes under Konto. Linket kan hentes højst 120 gange i timen pr. IP. En frossen plan kan ændres af medlemmer med dobbelt bekræftelse; alle ændringer logges og mailes til medlemmerne.

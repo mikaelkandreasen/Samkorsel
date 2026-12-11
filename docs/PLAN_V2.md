@@ -16,14 +16,14 @@ Princip: behold arkitekturen (Python, SQLite, Docker, vanilla JS). Byg i små, t
 | Testscenarier fra reviewet | Gjort, undtagen genstart midt i en ændring (dækkes af SQLites transaktioner, ikke testet automatisk) |
 | PWA-manifest | Gjort (uden offline-lager) |
 
-## P2 – næste fase
-1. **Kalender-feed (ICS)** pr. bruger med hemmeligt token: mine kørsler og mine børns kørsel. Token kan nulstilles. Kræver tabel `calendar_tokens` og endpoint `GET /cal/{token}.ics`.
-2. **Påmindelser på mail** dagen før og kl. 1 time før. Kræver en planlagt baggrundsopgave og brugerindstilling pr. kategori; kritiske beskeder (aflysning, udeblevet barn) kan ikke slås fra.
-3. **Bekræftelse af kørsler:** biler oprettet af andre end chaufføren (fx administrator) skal accepteres af chaufføren.
-4. **Afhentningssteder:** adresse/mødested pr. barn og pr. kørsel. Adresser er følsomme; kun synlige for chaufføren og administratorer på kørselsdagen.
-5. **Autostole/selepuder:** krav pr. barn og udstyr pr. bil, og matchning i fordelingen (hård begrænsning).
-6. **Fravær** som egen funktion pr. barn og uge (i dag: fjern behov for den uge).
-7. **Administrative værktøjer:** kopiér aktivitet til næste sæson, CSV-import/-eksport, masseinvitation, overdragelse af administratorrolle.
+## Gjort i 1.6.0
+Kalender-feed (ICS), mailpåmindelser, autostole, fravær, CSV-eksport, masseinvitation, kopiering til næste sæson og blød frysning med dobbelt bekræftelse og besked til alle medlemmer.
+
+## P2 – stadig åbent
+1. **Bekræftelse af kørsler:** gælder kun, hvis andre end chaufføren begynder at oprette biler for dem. I dag opretter chaufføren selv sin bil, så der er intet at bekræfte.
+2. **Afhentningssteder:** adresse/mødested pr. barn og pr. kørsel. Adresser er følsomme; kun synlige for chaufføren og administratorer på kørselsdagen.
+3. **Påmindelser 1 time før** (i dag kun aftenen før) og CSV-*import*, overdragelse af administratorrolle.
+4. **Ægte web push** til frysningsbeskeder: kræver service worker, VAPID (ES256) og et krypteringsbibliotek, som ikke findes i Pythons standardbibliotek. I dag sendes mail og ændringerne vises i appen.
 
 ## P3 – senere
 - Web push (kræver service worker og VAPID; vær forsigtig med persondata i push-tekster).

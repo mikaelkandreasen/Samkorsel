@@ -5,6 +5,19 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-11
+
+### Tilføjet
+- **Blød frysning:** aktivitetens administrator kan fryse planen (fx når begivenheden starter eller lukkes). Planen kan stadig ændres, men hver ændring kræver dobbelt bekræftelse (to dialoger plus en servertoken bundet til brugeren), og alle medlemmer får en mail med præcis, hvad der er ændret. Ændringerne vises i et banner og i ændringsloggen. Kørselsstatus (hentet/afleveret) er ikke omfattet. NB: det er mail og visning i appen, ikke web push.
+- **Kalender-feed (ICS):** hemmeligt link pr. bruger, vist én gang (kun hash gemmes), kan nulstilles og slettes. Viser egen kørsel med hvilke børn, der skal med, og egne børns kørsel med hvem de kører med. Aldrig telefonnumre.
+- **Påmindelser på mail** aftenen før (kan slås fra under Konto; aflysninger og udeblevne børn kan ikke slås fra). Chauffører får besked om, hvem de skal have med, forældre om deres børns kørsel, og administratorer om kørsler uden chauffør.
+- **Autostole/puder:** krav pr. barn og antal pr. bil, som hård begrænsning i manuel og automatisk placering.
+- **Fravær** pr. barn og uge: barnet tages af ugens biler, og chaufførerne får besked.
+- **Administrative værktøjer:** CSV-eksport (beskyttet mod formelinjektion), masseinvitation (op til 50) og kopiering af en aktivitet til næste sæson (børn, behov, medlemmer og tider, men ikke biler).
+
+### Ændret
+- Intern: `dt.UTC`, `ApiError` kan bære ekstra felter.
+
 ## [1.5.0] - 2026-12-11
 
 Bygget på et teknisk review. Prioritet: først sikkerhed og pålidelighed, så sporbarhed; kalender, push og avanceret fordeling ligger i `docs/PLAN_V2.md`.

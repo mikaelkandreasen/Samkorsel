@@ -147,3 +147,11 @@ Et eksternt teknisk review (december 2026) pegede på, at appen løste "hvem kø
 5. **Bevidst udskudt** (se `PLAN_V2.md`): kalender, push, påmindelser, adresser, autostole og økonomi. De kræver baggrundsopgaver eller nye persondata og bør bygges et ad gangen.
 
 **Mail i baggrunden:** mails køes under forespørgslen og sendes først efter commit, så en langsom mailserver ikke holder databasens skrivelås. Uden SMTP sendes ingen mails, men ændringen virker.
+
+
+## E. v1.6.0
+
+- **Blød frysning:** en hård lås ville tvinge administratoren til at åbne og lukke for hver nødændring. I stedet er planen stadig redigerbar, men friktionen er bevidst: to bekræftelser i klienten og en servertoken (bundet til bruger, aktivitet og frysetidspunkt), så en API-klient ikke kan ændre ved et uheld. Alle medlemmer får mail med ændringens indhold uden telefonnumre. Tokenens hemmelighed er pr. proces; efter en genstart skal en åben bekræftelse gentages, hvilket er uskadeligt.
+- **Kalender-feed:** token er 256 bit, vises én gang og gemmes kun som hash; nulstilling ugyldiggør det gamle link. Feedet indeholder fornavne på børn og chaufførens navn, fordi brugeren selv bad om det, men aldrig telefonnumre. Hvem som helst med linket kan læse kalenderen, så det skal behandles som en adgangskode.
+- **Påmindelser** sendes af den eksisterende timesløjfe efter `REMINDER_HOUR` og dedupliceres i `reminders_sent`.
+- **Autostole** er en hård begrænsning, ikke en præference: et barn, der skal have autostol, placeres aldrig i en bil uden ledig pude.

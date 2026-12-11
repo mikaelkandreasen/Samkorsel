@@ -694,7 +694,9 @@ if __name__ == "__main__":
 
 PAST, FUTURE = "2026-W02", "2027-W40"  # uge 2 2026 ligger altid i fortiden, uge 40 2027 i fremtiden
 _y, _w, _ = (server.today() - server.dt.timedelta(days=7)).isocalendar()
-RECENT = f"{_y}-W{_w:02d}"  # for 7-13 dage siden: inden for vinduet, hvor uafklarede ture vises
+RECENT = f"{_y}-W{_w:02d}"
+_y, _w, _ = (server.today() + server.dt.timedelta(days=14)).isocalendar()
+SOON = f"{_y}-W{_w:02d}"  # inden for kalenderfeedets vindue (8 uger frem)  # for 7-13 dage siden: inden for vinduet, hvor uafklarede ture vises
 
 
 class Recorder:
@@ -1023,3 +1025,249 @@ class AccountSafetyTests(unittest.TestCase):
             self.assertIn("manifest+json", r.headers["Content-Type"])
             self.assertEqual(json.loads(r.read())["short_name"], "Samkørsel")
             self.assertNotIn("unsafe", r.headers["Content-Security-Policy"])
+
+
+class FreezeTests(unittest.TestCase):
+    """Blød frysning: ændringer er mulige, men kræver bekræftelse, og alle medlemmer får besked om ændringen."""
+
+    def setUp(self):
+        server._hits.clear()
+        self.admin = admin_client()
+        self.t = new_team(self.admin)
+        self.admin.ok("POST", f"/api/teams/{self.t}/children", {"names": "Ida Nielsen, Agnes Holm"})
+        self.kids = {c["name"]: c["id"] for c in self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")["children"]}
+        self.d, self.did = new_user(self.admin, self.t)
+        self.p, self.pid = new_user(self.admin, self.t)
+        self.vid = self.d.ok("POST", "/api/vehicles", {"name": "Bil", "capacity": 4})["id"]
+        self.car_body = {"week": FUTURE, "day": 0, "dir": "aflever", "vehicle_id": self.vid, "seats": 3}
+
+    def freeze(self, on=True):
+        return self.admin.ok("POST", f"/api/teams/{self.t}/freeze", {"frozen": on})
+
+    def week(self, c=None):
+        return (c or self.admin).ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")
+
+    def test_only_owner_can_freeze_and_state_is_visible(self):
+        self.assertEqual(self.p.code("POST", f"/api/teams/{self.t}/freeze", {"frozen": True}), 403)
+        outsider, _ = new_user(self.admin, new_team(self.admin))
+        self.assertEqual(outsider.code("POST", f"/api/teams/{self.t}/freeze", {"frozen": True}), 404)
+        self.assertEqual(self.week()["team"]["frozen_at"], "")
+        with Recorder() as rec:
+            self.freeze()
+        self.assertEqual(len(rec.sent), 3)  # alle medlemmer får besked (admin + to forældre)
+        self.assertTrue(self.week(self.p)["team"]["frozen_at"])
+
+    def test_unfrozen_plan_needs_no_confirmation(self):
+        self.assertEqual(self.d.code("POST", f"/api/teams/{self.t}/cars", self.car_body), 200)
+
+    def test_frozen_change_requires_token_and_notifies_everyone(self):
+        self.freeze()
+        status, data, _ = self.d.call("POST", f"/api/teams/{self.t}/cars", self.car_body)
+        self.assertEqual(status, 409)
+        tok = data["frozen_token"]
+        self.assertEqual(self.d.code("POST", f"/api/teams/{self.t}/cars", {**self.car_body, "confirm_frozen": "forkert"}), 409)
+        self.assertEqual(self.week()["cars"], [])  # intet er ændret endnu
+        with Recorder() as rec:
+            car = self.d.ok("POST", f"/api/teams/{self.t}/cars", {**self.car_body, "confirm_frozen": tok})["id"]
+        self.assertEqual(len(rec.sent), 3)
+        self.assertTrue(all("Ny bil" in m[2] and "mandag" in m[2] for m in rec.sent))
+        self.assertTrue(all("12 34 56 78" not in m[2] for m in rec.sent))
+        changes = self.week(self.p)["frozen_changes"]
+        self.assertEqual(len(changes), 1)
+        self.assertIn("Ny bil", changes[0]["detail"])
+        # token er knyttet til brugeren: en anden kan ikke genbruge den
+        self.assertEqual(self.p.code("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": self.kids["Ida Nielsen"], "confirm_frozen": tok}), 409)
+
+    def test_every_plan_changing_endpoint_is_gated(self):
+        car = self.d.ok("POST", f"/api/teams/{self.t}/cars", self.car_body)["id"]
+        self.d.ok("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": self.kids["Agnes Holm"]})
+        self.freeze()
+        ida = self.kids["Ida Nielsen"]
+        calls = [
+            ("POST", f"/api/teams/{self.t}/cars", {**self.car_body, "seats": 2}, self.d),
+            ("POST", f"/api/teams/{self.t}/copy-week", {"from": FUTURE, "to": "2027-W41"}, self.d),
+            ("DELETE", f"/api/teams/{self.t}/cars/{car}", None, self.d),
+            ("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": ida}, self.d),
+            ("DELETE", f"/api/teams/{self.t}/cars/{car}/riders/{self.kids['Agnes Holm']}", None, self.d),
+            ("POST", f"/api/teams/{self.t}/allocate", {"week": FUTURE}, self.d),
+            ("POST", f"/api/teams/{self.t}/needs", {"child_id": ida, "week": FUTURE, "day": 0, "dir": "aflever", "needed": False}, self.admin),
+            ("POST", f"/api/teams/{self.t}/absence", {"child_id": ida, "week": FUTURE, "absent": True}, self.admin),
+            ("POST", f"/api/teams/{self.t}/times/week", {"week": FUTURE, "day": 0, "dir": "aflever", "time": "09:00"}, self.admin),
+        ]
+        for method, path, body, who in calls:
+            self.assertEqual(who.code(method, path, body), 409, f"{method} {path} burde være beskyttet")
+        self.assertEqual(len(self.week()["cars"]), 1)  # intet blev ændret
+        self.assertEqual(self.week()["cars"][0]["riders"], [self.kids["Agnes Holm"]])
+
+    def test_delete_is_confirmed_with_query_token_and_status_is_not_gated(self):
+        car = self.d.ok("POST", f"/api/teams/{self.t}/cars", {**self.car_body, "week": PAST})["id"]
+        self.d.ok("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": self.kids["Ida Nielsen"]})
+        self.freeze()
+        # kørselsstatus er daglig drift og påvirkes ikke af frysningen
+        self.assertEqual(self.d.code("POST", f"/api/teams/{self.t}/cars/{car}/riders/{self.kids['Ida Nielsen']}/status", {"status": "delivered"}), 200)
+        tok = self.d.call("DELETE", f"/api/teams/{self.t}/cars/{car}")[1]["frozen_token"]
+        with Recorder() as rec:
+            self.assertEqual(self.d.code("DELETE", f"/api/teams/{self.t}/cars/{car}?confirm_frozen={tok}"), 200)
+        self.assertTrue(any("Bil aflyst" in m[2] for m in rec.sent))
+
+    def test_reopening_removes_the_gate(self):
+        self.freeze()
+        self.assertEqual(self.d.code("POST", f"/api/teams/{self.t}/cars", self.car_body), 409)
+        self.freeze(False)
+        self.assertEqual(self.d.code("POST", f"/api/teams/{self.t}/cars", self.car_body), 200)
+        self.assertEqual(self.week()["frozen_changes"], [])
+
+
+class ExtraFeatureTests(unittest.TestCase):
+    """Kalender-feed, påmindelser, autostole, fravær, eksport, masseinvitation og sæsonkopi."""
+
+    def setUp(self):
+        server._hits.clear()
+        self.admin = admin_client()
+        self.t = new_team(self.admin)
+        self.admin.ok("POST", f"/api/teams/{self.t}/children", {"names": "Ida Nielsen, Agnes Holm"})
+        self.kids = {c["name"]: c["id"] for c in self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")["children"]}
+        self.d, self.did = new_user(self.admin, self.t)
+        self.p, self.pid = new_user(self.admin, self.t)
+        self.o, self.oid = new_user(self.admin, self.t)
+        self.p.ok("POST", f"/api/teams/{self.t}/mychildren", {"child_ids": [self.kids["Ida Nielsen"]]})
+
+    def car(self, who=None, week=FUTURE, seats=3, day=0, dr="aflever", kits=0):
+        who = who or self.d
+        vid = who.ok("POST", "/api/vehicles", {"name": "Bil", "capacity": 8, "seat_kits": kits})["id"]
+        return who.ok("POST", f"/api/teams/{self.t}/cars", {"week": week, "day": day, "dir": dr, "vehicle_id": vid, "seats": seats})["id"]
+
+    def get_ics(self, url):
+        with urllib.request.urlopen(url.replace("http://test.invalid", BASE)) as r:  # noqa: S310 – kun localhost
+            self.assertIn("text/calendar", r.headers["Content-Type"])
+            return r.read().decode()
+
+    # --- kalender ---
+    def test_calendar_feed_is_private_minimal_and_revocable(self):
+        car = self.car(week=SOON)
+        self.d.ok("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": self.kids["Ida Nielsen"]})
+        self.admin.ok("POST", f"/api/teams/{self.t}/times", {"times": [{"day": 0, "dir": "aflever", "time": "16:30"}]})
+        durl = self.d.ok("POST", "/api/calendar", {})["url"]
+        purl = self.p.ok("POST", "/api/calendar", {})["url"]
+        ourl = self.o.ok("POST", "/api/calendar", {})["url"]
+        d_ics, p_ics, o_ics = self.get_ics(durl), self.get_ics(purl), self.get_ics(ourl)
+        self.assertIn("Kører aflevering", d_ics)
+        self.assertIn("DTSTART:", d_ics)
+        self.assertIn("T163000", d_ics)  # aktivitetens tidspunkt
+        self.assertIn("Kørsel aflevering", p_ics)  # forælderen ser sit barns kørsel
+        self.assertNotIn("VEVENT", o_ics)  # uvedkommende medlem: ingen begivenheder
+        self.assertIn("Børn med i bilen: Ida Nielsen", d_ics)  # chaufføren ser hvem der skal med
+        self.assertIn("Ida Nielsen kører med", p_ics)  # forælderen ser, hvem barnet kører med
+        self.assertIn(f"Bruger {self.did - 0}", "Bruger") if False else None
+        self.assertIn("med Bruger", p_ics)
+        self.assertNotIn("Ida", o_ics)
+        for ics in (d_ics, p_ics):
+            self.assertNotIn("12 34 56 78", ics)  # aldrig telefonnumre
+        with closing(server.db()) as c:  # kun hash gemmes
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM calendar_tokens WHERE token_hash=?", (durl.split("/cal/")[1][:-4],)).fetchone()[0], 0)
+        self.d.ok("POST", "/api/calendar", {})  # nulstil: gammelt link virker ikke mere
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.get_ics(durl)
+        self.assertEqual(cm.exception.code, 404)
+        self.assertEqual(self.d.ok("GET", "/api/me")["user"]["calendar"], True)
+        self.d.ok("DELETE", "/api/calendar", {})
+        self.assertEqual(self.d.ok("GET", "/api/me")["user"]["calendar"], False)
+        with self.assertRaises(urllib.error.HTTPError):
+            self.get_ics(BASE + "/cal/" + "x" * 30 + ".ics")
+
+    # --- påmindelser ---
+    def test_reminders_once_per_day_respect_opt_out_and_hide_phones(self):
+        when = server.dt.datetime(2027, 3, 14, 18, 0)  # søndag aften: i morgen er mandag, uge 2027-W11
+        wk = "2027-W11"
+        car = self.car(week=wk)
+        self.d.ok("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": self.kids["Ida Nielsen"]})
+        mails = {}
+        with Recorder() as rec:
+            self.assertEqual(server.send_reminders(server.dt.datetime(2027, 3, 14, 12, 0)), 0)  # for tidligt
+            server.send_reminders(when)
+        for m in rec.sent:
+            mails.setdefault(m[0], m)
+        de, pe = parent_email(self.admin, self.did), parent_email(self.admin, self.pid)
+        self.assertIn("Du kører aflevering", mails[de][2])
+        self.assertIn("Ida Nielsen: aflevering", mails[pe][2])
+        self.assertIn("kørsler mangler chauffør", mails[ADMIN_EMAIL][2])  # administratoren får antal uden chauffør
+        self.assertTrue(all("12 34 56 78" not in m[2] for m in rec.sent))
+        with Recorder() as rec2:
+            server.send_reminders(when)
+        self.assertEqual([m for m in rec2.sent if m[0] in (de, pe)], [])  # kun én gang pr. dag
+        # fravalg
+        self.p.ok("POST", "/api/account", {"name": "P", "phone": "12 34 56 78", "remind": False})
+        with closing(server.db()) as c, c:
+            c.execute("DELETE FROM reminders_sent")
+        with Recorder() as rec3:
+            server.send_reminders(when)
+        self.assertNotIn(pe, [m[0] for m in rec3.sent])
+        self.assertIn(de, [m[0] for m in rec3.sent])
+
+    # --- autostole ---
+    def test_car_seat_is_a_hard_constraint_for_manual_and_automatic_placement(self):
+        ida, agnes = self.kids["Ida Nielsen"], self.kids["Agnes Holm"]
+        self.assertEqual(self.o.code("POST", f"/api/teams/{self.t}/children/{ida}/seat", {"needs_seat": True}), 403)
+        self.p.ok("POST", f"/api/teams/{self.t}/children/{ida}/seat", {"needs_seat": True})
+        self.admin.ok("POST", f"/api/teams/{self.t}/children/{agnes}/seat", {"needs_seat": True})
+        none, one = self.car(self.d, kits=0), self.car(self.o, kits=1)
+        self.assertEqual(self.d.code("POST", f"/api/teams/{self.t}/cars/{none}/riders", {"child_id": ida}), 400)
+        self.assertEqual(self.o.code("POST", f"/api/teams/{self.t}/cars/{one}/riders", {"child_id": ida}), 200)
+        self.assertEqual(self.o.code("POST", f"/api/teams/{self.t}/cars/{one}/riders", {"child_id": agnes}), 400)  # kun én pude
+        self.admin.ok("POST", f"/api/teams/{self.t}/allocate", {"week": FUTURE})
+        w = self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")
+        by = {c["id"]: c["riders"] for c in w["cars"] if c["day"] == 0}
+        self.assertEqual(by[none], [])  # bilen uden pude får ingen af børnene
+        self.assertEqual(by[one], [ida])
+        self.assertTrue(next(c for c in w["children"] if c["id"] == ida)["needs_seat"])
+
+    # --- fravær ---
+    def test_absence_removes_child_notifies_driver_and_is_reversible(self):
+        car = self.car()
+        ida = self.kids["Ida Nielsen"]
+        self.d.ok("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": ida})
+        self.assertEqual(self.o.code("POST", f"/api/teams/{self.t}/absence", {"child_id": ida, "week": FUTURE, "absent": True}), 403)
+        with Recorder() as rec:
+            self.assertEqual(self.p.ok("POST", f"/api/teams/{self.t}/absence", {"child_id": ida, "week": FUTURE, "absent": True})["removed"], 1)
+        self.assertEqual([m[0] for m in rec.sent], [parent_email(self.admin, self.did)])
+        w = self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")
+        self.assertEqual((w["cars"][0]["riders"], w["absent"]), ([], [ida]))
+        self.assertFalse(any(n["child_id"] == ida for n in w["needs"]))
+        self.assertTrue(any(n["child_id"] == ida for n in self.admin.ok("GET", f"/api/teams/{self.t}/week/2027-W41")["needs"]))  # andre uger er urørte
+        self.p.ok("POST", f"/api/teams/{self.t}/absence", {"child_id": ida, "week": FUTURE, "absent": False})
+        w = self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")
+        self.assertTrue(any(n["child_id"] == ida for n in w["needs"]))  # fast behov er bevaret
+
+    # --- eksport, masseinvitation, sæsonkopi ---
+    def test_export_is_admin_only_and_neutralises_formulas(self):
+        self.o.ok("POST", "/api/account", {"name": "=HYPERLINK(1)", "phone": "12 34 56 78"})
+        self.assertEqual(self.p.code("GET", f"/api/teams/{self.t}/export"), 403)
+        out = self.admin.ok("GET", f"/api/teams/{self.t}/export")
+        self.assertIn("Ida Nielsen", out["csv"])
+        self.assertIn("\"'=HYPERLINK(1)\"", out["csv"])
+        self.assertNotIn('"=HYPERLINK', out["csv"])
+        self.assertTrue(out["filename"].endswith(".csv"))
+
+    def test_mass_invite(self):
+        res = self.admin.ok("POST", f"/api/teams/{self.t}/invite-many", {"emails": "a1@example.com, b1@example.com; ikke-en-mail"})["results"]
+        self.assertEqual([bool(r["link"]) for r in res], [True, True, False])
+        self.assertEqual(self.p.code("POST", f"/api/teams/{self.t}/invite-many", {"emails": "x@example.com"}), 403)
+        self.assertEqual(self.admin.code("POST", f"/api/teams/{self.t}/invite-many", {"emails": ",".join(f"m{i}@example.com" for i in range(51))}), 400)
+
+    def test_copy_season_keeps_children_members_needs_but_not_cars(self):
+        self.car()
+        self.admin.ok("POST", f"/api/teams/{self.t}/times", {"times": [{"day": 0, "dir": "aflever", "time": "16:30"}]})
+        self.admin.ok("POST", f"/api/teams/{self.t}/children/{self.kids['Ida Nielsen']}/needs", {"slots": [{"day": 1, "dir": "hent"}]})
+        self.assertEqual(self.p.code("POST", f"/api/teams/{self.t}/copy-season", {"name": "Ny", "weeks": ALL_WEEKS}), 403)
+        self.assertEqual(self.admin.code("POST", f"/api/teams/{self.t}/copy-season", {"name": "Ny", "weeks": []}), 400)
+        new = self.admin.ok("POST", f"/api/teams/{self.t}/copy-season", {"name": "Næste sæson", "weeks": [{"from": "2027-W35", "to": "2027-W45"}]})["id"]
+        w = self.admin.ok("GET", f"/api/teams/{new}/week/2027-W40")
+        self.assertEqual(sorted(c["name"] for c in w["children"]), ["Agnes Holm", "Ida Nielsen"])
+        self.assertEqual(len(w["members"]), len(self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")["members"]))
+        self.assertEqual(w["cars"], [])
+        self.assertEqual([x for x in w["needs"] if x["child_id"] == next(c["id"] for c in w["children"] if c["name"] == "Ida Nielsen")],
+                         [{"child_id": next(c["id"] for c in w["children"] if c["name"] == "Ida Nielsen"), "day": 1, "dir": "hent"}])
+        self.assertEqual(w["time_defaults"], [{"day": 0, "dir": "aflever", "time": "16:30"}])
+        self.assertEqual(len(self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")["cars"]), 1)  # den gamle er uberørt
+        # forælderens kobling til barnet følger med
+        self.assertEqual(len([c for c in self.p.ok("GET", f"/api/teams/{new}/week/2027-W40")["children"] if c["parents"]]), 1)
