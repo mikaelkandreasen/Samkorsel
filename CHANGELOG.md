@@ -5,6 +5,11 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-14
+
+### Ændret
+- Udgivelse kræver ikke længere et manuelt tag: et push til `main`, hvor `app/VERSION` er ændret (fx fra GitHub Desktop), bygger og udgiver Docker-imaget og opretter tag og Release automatisk.
+
 ## [1.8.0] - 2026-12-11
 
 ### Tilføjet

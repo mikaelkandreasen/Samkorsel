@@ -117,7 +117,7 @@ pip install ruff && ruff check .           # lint
 ```
 
 Se [CONTRIBUTING.md](CONTRIBUTING.md). Versionering følger [SemVer](https://semver.org/lang/da/); versionen står i `app/VERSION`
-og vises nederst i appen. Udgivelser tagges `vX.Y.Z`, hvorefter GitHub Actions bygger og udgiver Docker-imaget og en GitHub Release
+og vises nederst i appen. En udgivelse sker ved at pushe en ændret `app/VERSION` til `main` (tagget `vX.Y.Z` oprettes automatisk), hvorefter GitHub Actions bygger og udgiver Docker-imaget og en GitHub Release
 (se [docs/UDGIVELSE.md](docs/UDGIVELSE.md) for tjekliste til at gøre repoet offentligt).
 
 ## Licens

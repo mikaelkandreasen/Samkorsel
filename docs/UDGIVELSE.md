@@ -16,17 +16,13 @@ Kør først `python -m unittest discover -s tests` og `node --test tests/fronten
 - [ ] **Dependabot alerts** og **Dependabot security updates**: slå til (`.github/dependabot.yml` følger allerede med).
 - [ ] **Private vulnerability reporting**: slå til (så `SECURITY.md` virker).
 - [ ] **Code scanning**: CodeQL kører via `.github/workflows/codeql.yml`.
-- [ ] **Branches → beskyt `main`**: kræv pull request og grønne checks (`test`, `docker`, `secrets`).
+- [ ] **Branches → beskyt `main`**: kræv grønne checks (`test`, `docker`, `secrets`). Kræv *ikke* pull request, hvis du er alene og pusher direkte fra GitHub Desktop; det ville afvise dit push.
 - [ ] **Actions → General**: sæt "Workflow permissions" til *Read repository contents*, og kræv godkendelse for workflows fra eksterne bidragydere.
 - [ ] Slå tofaktor til på din GitHub-konto.
 - [ ] Tilføj en beskrivelse og emner (topics), fx `carpool`, `self-hosted`, `docker`.
 
 ## 3. Første udgivelse
-```bash
-git tag v1.0.0
-git push origin main --tags
-```
-Release-workflowet bygger og udgiver `ghcr.io/<ejer>/<repo>:1.0.0` og opretter en GitHub Release. Pakken i GitHub Container Registry er som standard privat –
+Ret `app/VERSION`, commit og tryk **Push origin** i GitHub Desktop. Release-workflowet bygger og udgiver `ghcr.io/<ejer>/<repo>:<version>`, opretter tagget og en GitHub Release (ingen kommandolinje nødvendig). Pakken i GitHub Container Registry er som standard privat –
 gør den offentlig under *Packages → Package settings*, hvis andre skal kunne hente imaget.
 
 ## 4. Persondata

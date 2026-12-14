@@ -1,10 +1,18 @@
 name: Release
 
 on:
+  # Ingen kommandolinje nødvendig: et almindeligt push til main fra GitHub Desktop, hvor app/VERSION er ændret, udgiver versionen
+  # (GitHub opretter selv tagget vX.Y.Z). Et manuelt tag virker stadig.
   push:
+    branches: [main]
+    paths: ["app/VERSION"]
     tags: ["v*.*.*"]
   # Manuel start: Actions > Release > Run workflow. Udgiver versionen i app/VERSION.
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
