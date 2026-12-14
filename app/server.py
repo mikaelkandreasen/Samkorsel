@@ -262,6 +262,10 @@ def init_db():
             conn.execute("ALTER TABLE users ADD COLUMN remind INTEGER NOT NULL DEFAULT 1")
         if "seat_kits" not in {r["name"] for r in conn.execute("PRAGMA table_info(vehicles)")}:
             conn.execute("ALTER TABLE vehicles ADD COLUMN seat_kits INTEGER NOT NULL DEFAULT 0")
+        if "address" not in {r["name"] for r in conn.execute("PRAGMA table_info(children)")}:
+            conn.execute("ALTER TABLE children ADD COLUMN address TEXT NOT NULL DEFAULT ''")
+        if "km" not in {r["name"] for r in conn.execute("PRAGMA table_info(teams)")}:
+            conn.execute("ALTER TABLE teams ADD COLUMN km INTEGER NOT NULL DEFAULT 0")
         if "needs_seat" not in {r["name"] for r in conn.execute("PRAGMA table_info(children)")}:
             conn.execute("ALTER TABLE children ADD COLUMN needs_seat INTEGER NOT NULL DEFAULT 0")
         if "frozen_at" not in {r["name"] for r in conn.execute("PRAGMA table_info(teams)")}:
@@ -901,8 +905,16 @@ def r_week(ctx, tid, week):
     for r in conn.execute("SELECT uc.child_id, uc.user_id FROM user_children uc JOIN children c ON c.id=uc.child_id "
                           "WHERE c.team_id=?", (team["id"],)):
         parents.setdefault(r["child_id"], []).append(r["user_id"])
-    children = [{"id": r["id"], "name": r["name"], "parents": parents.get(r["id"], []), "needs_seat": bool(r["needs_seat"])}
-                for r in conn.execute("SELECT id,name,needs_seat FROM children WHERE team_id=? ORDER BY name COLLATE NOCASE", (team["id"],))]
+    # Adresser er følsomme: kun barnets forældre, aktivitetens administratorer og dagens chauffør (på kørselsdagen) ser dem
+    drives_today = {r["child_id"] for r in conn.execute(
+        "SELECT ri.child_id, c.week, c.day FROM riders ri JOIN cars c ON c.id=ri.car_id WHERE c.team_id=? AND c.user_id=? AND c.week=?",
+        (team["id"], ctx.user["id"], cur_week())) if car_date(r["week"], r["day"]) == today()}
+
+    def show_addr(cid):
+        return role == "admin" or ctx.user["id"] in parents.get(cid, []) or cid in drives_today
+    children = [{"id": r["id"], "name": r["name"], "parents": parents.get(r["id"], []), "needs_seat": bool(r["needs_seat"]),
+                 "address": r["address"] if show_addr(r["id"]) else ""}
+                for r in conn.execute("SELECT id,name,needs_seat,address FROM children WHERE team_id=? ORDER BY name COLLATE NOCASE", (team["id"],))]
     absent = [r["child_id"] for r in conn.execute("SELECT a.child_id FROM absences a JOIN children c ON c.id=a.child_id "
                                                    "WHERE c.team_id=? AND a.week=?", (team["id"], week))]
     cars = []
@@ -931,7 +943,7 @@ def r_week(ctx, tid, week):
     return {"today": today().isoformat(),
             "team": {"id": team["id"], "name": team["name"], "days": days_list(team["days"]), "role": role,
                      "weeks": weeks_list(team["weeks"]), "active": week_active(team["weeks"], week),
-                     "frozen_at": team["frozen_at"]},
+                     "frozen_at": team["frozen_at"], "km": team["km"]},
             "frozen_changes": [dict(r) for r in conn.execute(
                 "SELECT actor,detail,at FROM audit WHERE team_id=? AND action='frossen_ændring' ORDER BY id DESC LIMIT 8", (team["id"],))]
             if team["frozen_at"] else [],
@@ -1569,6 +1581,108 @@ def r_child_seat(ctx, tid, cid):
     return {"ok": True}
 
 
+def r_child_address(ctx, tid, cid):
+    """Afhentningsadresse pr. barn. Kun forældre og administratorer kan sætte den; se r_week for hvem der kan læse den."""
+    _, role = need_member(ctx, tid)
+    child_in_team(ctx, tid, cid)
+    if not may_edit_child(ctx, role, int(cid)):
+        raise ApiError(403, "Kun barnets forældre og aktivitetens administratorer kan ændre det")
+    addr = " ".join(str(ctx.body.get("address", "")).split())
+    if len(addr) > 120:
+        raise ApiError(400, "Adressen er for lang")
+    ctx.conn.execute("UPDATE children SET address=? WHERE id=?", (addr, int(cid)))
+    audit(ctx, tid, "adresse_ændret", f"barn {int(cid)}")  # selve adressen skrives aldrig i loggen
+    return {"ok": True}
+
+
+def r_import_children(ctx, tid):
+    """CSV/tekst: «Navn» eller «Navn;forælder@mail» pr. linje. Eksisterende børn springes over; forælder kobles kun, hvis mailen er medlem."""
+    team = need_manage(ctx, tid)
+    lines = [ln for ln in str(ctx.body.get("text", "")).replace("\ufeff", "").splitlines() if ln.strip()]
+    if lines and re.match(r"^\s*(navn|name|barn)\b", lines[0], re.I):
+        lines = lines[1:]
+    if not lines:
+        raise ApiError(400, "Der er ingen børn i teksten")
+    if len(lines) > 150:
+        raise ApiError(400, "Højst 150 børn ad gangen")
+    added, skipped, linked, unknown = [], [], 0, []
+    for ln in lines:
+        parts = [x.strip() for x in re.split(r"[;\t]|,(?=\s*\S+@)", ln)]
+        name = clean_name(parts[0], "Navn", 80)
+        if len(name.split()) < 2:
+            raise ApiError(400, f"Skriv både fornavn og efternavn: {name}")
+        cur = ctx.conn.execute("INSERT OR IGNORE INTO children(team_id,name) VALUES (?,?)", (team["id"], name))
+        if cur.rowcount:
+            add_default_needs(ctx.conn, cur.lastrowid)
+            added.append(name)
+            cid = cur.lastrowid
+        else:
+            skipped.append(name)
+            cid = ctx.conn.execute("SELECT id FROM children WHERE team_id=? AND name=?", (team["id"], name)).fetchone()["id"]
+        for em in parts[1:]:
+            em = em.strip().lower()
+            if not em:
+                continue
+            u = ctx.conn.execute("SELECT u.id FROM users u JOIN memberships m ON m.user_id=u.id AND m.team_id=? WHERE lower(u.email)=?",
+                                 (team["id"], em)).fetchone()
+            if u:
+                linked += ctx.conn.execute("INSERT OR IGNORE INTO user_children(user_id,child_id) VALUES (?,?)", (u["id"], cid)).rowcount
+            else:
+                unknown.append(em)
+    audit(ctx, tid, "børn_importeret", f"{len(added)} nye, {len(skipped)} fandtes")
+    return {"added": len(added), "skipped": len(skipped), "linked": linked, "unknown_emails": sorted(set(unknown))}
+
+
+def r_transfer(ctx, tid):
+    """Overdrag administratorrollen: modtageren bliver administrator, og den, der overdrager, bliver almindeligt medlem."""
+    team, role = need_member(ctx, tid)
+    if role != "admin":
+        raise ApiError(403, "Kun aktivitetens administrator kan overdrage rollen")
+    uid = as_int(ctx.body.get("user_id"), "Medlem", 1, 10**9)
+    if uid == ctx.user["id"]:
+        raise ApiError(400, "Vælg et andet medlem")
+    tgt = ctx.conn.execute("SELECT u.email,u.name FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.team_id=? AND u.id=? AND u.active=1",
+                           (team["id"], uid)).fetchone()
+    if not tgt:
+        raise ApiError(404, "Medlemmet findes ikke")
+    ctx.conn.execute("UPDATE memberships SET role='admin' WHERE team_id=? AND user_id=?", (team["id"], uid))
+    ctx.conn.execute("UPDATE memberships SET role='member' WHERE team_id=? AND user_id=?", (team["id"], ctx.user["id"]))
+    who = ctx.user["name"] or ctx.user["email"]
+    audit(ctx, tid, "administrator_overdraget", f"til {tgt['name'] or tgt['email']}")
+    ctx.mails.append((tgt["email"], f"Samkørsel: du er nu administrator af {team['name']}",
+                      f"Hej\n\n{who} har overdraget administratorrollen for {team['name']} til dig.\n\n{BASE_URL}/\n"))
+    return {"ok": True}
+
+
+def r_set_km(ctx, tid):
+    team = need_manage(ctx, tid)
+    km = as_int(ctx.body.get("km") or 0, "Kilometer", 0, 500)
+    ctx.conn.execute("UPDATE teams SET km=? WHERE id=?", (km, team["id"]))
+    return {"ok": True}
+
+
+def r_economy(ctx, tid):
+    """Valgfrit kørselsregnskab: gennemførte ture (dato passeret) pr. chauffør × aktivitetens km pr. tur. Administratorer ser alle, andre kun sig selv."""
+    team, role = need_member(ctx, tid)
+    rows = {}
+    for c in ctx.conn.execute("SELECT c.id,c.week,c.day,c.user_id,COALESCE(NULLIF(u.name,''),u.email) AS name,"
+                              "(SELECT COUNT(*) FROM riders r WHERE r.car_id=c.id AND r.status!='noshow') AS kids "
+                              "FROM cars c JOIN users u ON u.id=c.user_id WHERE c.team_id=?", (team["id"],)):
+        d = car_date(c["week"], c["day"])
+        if not d or d > today():
+            continue
+        x = rows.setdefault(c["user_id"], {"user_id": c["user_id"], "name": c["name"], "rides": 0, "children": 0})
+        x["rides"] += 1
+        x["children"] += c["kids"]
+    out = []
+    for x in rows.values():
+        x["km"] = x["rides"] * team["km"]
+        if role == "admin" or x["user_id"] == ctx.user["id"]:
+            out.append(x)
+    out.sort(key=lambda x: (-x["rides"], x["name"].lower()))
+    return {"km_per_ride": team["km"], "rows": out, "all_visible": role == "admin"}
+
+
 def r_absence(ctx, tid):
     """Fravær for en hel uge: barnet har ikke behov for kørsel og fjernes fra ugens biler. Chaufførerne får besked."""
     team, role = need_member(ctx, tid)
@@ -1797,6 +1911,59 @@ def send_reminders(when=None):
     return len(mails)
 
 
+def send_hour_reminders(when=None):
+    """Påmindelse senest én time før en tur (kræver, at aktiviteten har et tidspunkt for dagen/retningen): chauffør og børnenes forældre,
+    samt chauffør og ønsker på voksenture. Én gang pr. bruger og tur; brugere kan slå påmindelser fra. Returnerer antal mails."""
+    when = when or dt.datetime.now()
+    day_d = when.date()
+    y, w, wd = day_d.isocalendar()
+    week, day = f"{y}-W{w:02d}", wd - 1
+
+    def soon(t):
+        try:
+            start = dt.datetime.combine(day_d, dt.time(int(t[:2]), int(t[3:])))
+        except (ValueError, TypeError):
+            return False
+        return dt.timedelta(0) < start - when <= dt.timedelta(minutes=60)
+    mails = []
+
+    def add(conn, uid, key, subject, body):
+        u = conn.execute("SELECT email,remind FROM users WHERE id=? AND active=1", (uid,)).fetchone()
+        if not u or not u["remind"] or conn.execute("SELECT 1 FROM reminders_sent WHERE key=?", (key,)).fetchone():
+            return
+        conn.execute("INSERT INTO reminders_sent(key,at) VALUES (?,?)", (key, now()))
+        mails.append((u["email"], subject, body + f"\n\n{BASE_URL}/\n\n(Du kan slå påmindelser fra under Konto.)\n"))
+    with closing(db()) as conn, conn:
+        for team in conn.execute("SELECT * FROM teams WHERE archived_at=''").fetchall():
+            if day not in days_list(team["days"]) or not week_active(team["weeks"], week):
+                continue
+            names, parents = team_maps(conn, team["id"])
+            tmap = {(x["day"], x["dir"]): x["time"] for x in team_times(conn, team, week)}
+            for c in conn.execute("SELECT id,dir,user_id FROM cars WHERE team_id=? AND week=? AND day=?", (team["id"], week, day)):
+                t = tmap.get((day, c["dir"]))
+                if not t or not soon(t):
+                    continue
+                kids = [r["child_id"] for r in conn.execute("SELECT child_id FROM riders WHERE car_id=?", (c["id"],))]
+                what = "aflevering" if c["dir"] == "aflever" else "hentning"
+                add(conn, c["user_id"], f"h:car{c['id']}:{c['user_id']}:{day_d}", f"Samkørsel: du kører {what} kl. {t}",
+                    f"Hej\n\nDu kører {what} i {team['name']} kl. {t}. Børn i bilen: " + (", ".join(sorted(names[k] for k in kids)) or "ingen") + ".")
+                for k in kids:
+                    for p in parents.get(k, ()):
+                        add(conn, p, f"h:car{c['id']}:{p}:{day_d}", f"Samkørsel: {names[k]} skal køres kl. {t}",
+                            f"Hej\n\n{names[k]} skal køres ({what}) kl. {t} i {team['name']}.")
+        for x in conn.execute("SELECT l.*, t.name AS tname FROM lifts l JOIN teams t ON t.id=l.team_id "
+                              "WHERE l.status='open' AND l.date=? AND t.archived_at=''", (day_d.isoformat(),)).fetchall():
+            if not soon(x["time"]):
+                continue
+            if x["driver_id"]:
+                add(conn, x["driver_id"], f"h:lift{x['id']}:{x['driver_id']}", f"Samkørsel: du kører kl. {x['time']}",
+                    f"Hej\n\nDu kører {lift_text(x)} ({x['tname']}).")
+            add(conn, x["user_id"], f"h:lift{x['id']}:{x['user_id']}", f"Samkørsel: din tur kl. {x['time']}",
+                f"Hej\n\nDin tur: {lift_text(x)} ({x['tname']})." + ("" if x["driver_id"] else " Der er endnu ingen chauffør."))
+    queue_mails(mails)
+    return len(mails)
+
+
 STATUS_TEXT = {"": "nulstillet", "picked": "hentet", "delivered": "afleveret", "noshow": "mødte ikke op"}
 
 
@@ -2014,6 +2181,11 @@ ROUTES = [
     _R("POST", r"/api/teams/(\d+)/lifts/(\d+)/release", r_lift_release),
     _R("DELETE", r"/api/teams/(\d+)/lifts/(\d+)", r_lift_cancel),
     _R("POST", r"/api/teams/(\d+)/children/(\d+)/seat", r_child_seat),
+    _R("POST", r"/api/teams/(\d+)/children/(\d+)/address", r_child_address),
+    _R("POST", r"/api/teams/(\d+)/children-import", r_import_children),
+    _R("POST", r"/api/teams/(\d+)/transfer", r_transfer),
+    _R("POST", r"/api/teams/(\d+)/km", r_set_km),
+    _R("GET", r"/api/teams/(\d+)/economy", r_economy),
     _R("POST", r"/api/calendar", r_calendar_token),
     _R("DELETE", r"/api/calendar", r_calendar_revoke),
     _R("POST", r"/api/teams/(\d+)/cars/(\d+)/riders/(\d+)/status", r_rider_status),
@@ -2268,6 +2440,15 @@ def backup_loop():
         time.sleep(3600)
 
 
+def reminder_loop():
+    while True:
+        try:
+            send_hour_reminders()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(300)
+
+
 def cli_verify_backup(path):
     """python server.py --verify-backup /data/backups/samkorsel-....db"""
     ok, txt = check_db_file(path)
@@ -2296,6 +2477,7 @@ if __name__ == "__main__":
     init_db()
     bootstrap_admin()
     threading.Thread(target=backup_loop, daemon=True).start()
+    threading.Thread(target=reminder_loop, daemon=True).start()
     print(f"Samkørsel {VERSION} kører på port {PORT}, data i {DATA_DIR}, adresse {BASE_URL}", flush=True)
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)  # noqa: S104 – skal lytte i containeren
 

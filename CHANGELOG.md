@@ -5,6 +5,15 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-11
+
+### Tilføjet
+- **Afhentningsadresse pr. barn** (valgfri). Kun barnets forældre, aktivitetens administratorer og chaufføren på selve kørselsdagen kan se den. Den står aldrig i mails, log, eksport eller kalender, og kopieres ikke til en ny sæson.
+- **Påmindelse 1 time før** en tur (mail til chauffør og børnenes forældre; også voksenture). Kræver, at aktiviteten har et tidspunkt for dagen. Tjekkes hvert 5. minut og sendes højst én gang pr. tur; kan slås fra under Konto.
+- **Import af børn** fra liste/CSV (`Fornavn Efternavn;forælder@mail`), med kobling af forældre, der allerede er medlemmer.
+- **Overdragelse af administratorrollen** med én knap.
+- **Kørselsregnskab** (valgfrit): gennemførte ture og børn kørt pr. chauffør, og kilometer, hvis aktiviteten angiver km pr. tur. Administratorer ser alle; andre kun sig selv.
+
 ## [1.7.0] - 2026-12-11
 
 ### Tilføjet

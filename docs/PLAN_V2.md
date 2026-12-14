@@ -19,11 +19,16 @@ Princip: behold arkitekturen (Python, SQLite, Docker, vanilla JS). Byg i små, t
 ## Gjort i 1.6.0
 Kalender-feed (ICS), mailpåmindelser, autostole, fravær, CSV-eksport, masseinvitation, kopiering til næste sæson og blød frysning med dobbelt bekræftelse og besked til alle medlemmer.
 
-## P2 – stadig åbent
-1. **Bekræftelse af kørsler:** gælder kun, hvis andre end chaufføren begynder at oprette biler for dem. I dag opretter chaufføren selv sin bil, så der er intet at bekræfte.
-2. **Afhentningssteder:** adresse/mødested pr. barn og pr. kørsel. Adresser er følsomme; kun synlige for chaufføren og administratorer på kørselsdagen.
-3. **Påmindelser 1 time før** (i dag kun aftenen før) og CSV-*import*, overdragelse af administratorrolle.
-4. **Ægte web push** til frysningsbeskeder: kræver service worker, VAPID (ES256) og et krypteringsbibliotek, som ikke findes i Pythons standardbibliotek. I dag sendes mail og ændringerne vises i appen.
+## Gjort i 1.8.0
+Adresse pr. barn, påmindelse 1 time før, CSV-import af børn, overdragelse af administratorrolle og kørselsregnskab.
+
+## Besluttet
+- Faste, gentagne voksenture: **nej**, enkeltture er nok.
+- Web push: **vent** og se først, om mail fungerer i praksis (krav: service worker, VAPID og en krypteringspakke).
+
+## Stadig åbent
+- Bekræftelse af kørsler (kun relevant, hvis andre end chaufføren begynder at oprette biler for dem).
+- Hvad der sker, når tre-fire aktiviteter bruges samtidigt i produktion: følg backup-status og mailfejl i den første måned.
 
 ## P3 – senere
 - Web push (kræver service worker og VAPID; vær forsigtig med persondata i push-tekster).

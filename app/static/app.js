@@ -11,6 +11,7 @@ const LOGTXT = {bil_oprettet: 'Bil oprettet', bil_aflyst: 'Bil aflyst', barn_i_b
   medlem_fjernet: 'Medlem fjernet', arkiveret: 'Arkiveret', gendannet: 'Gendannet', frosset: 'Plan frosset', åbnet: 'Plan åbnet',
   frossen_ændring: 'Ændring i frossen plan', fravær: 'Fravær meldt', fravær_fjernet: 'Fravær fjernet', masseinvitation: 'Masseinvitation',
   tur_ønsket: 'Kørsel ønsket', tur_taget: 'Tur taget', tur_frigivet: 'Tur frigivet', tur_aflyst: 'Tur aflyst',
+  adresse_ændret: 'Adresse ændret', børn_importeret: 'Børn importeret', administrator_overdraget: 'Administratorrolle overdraget',
   eksport: 'Eksport', kopieret_fra: 'Kopieret fra tidligere aktivitet'};
 const THEME_LABEL = {system: 'Automatisk', light: 'Lys', dark: 'Mørk'};
 const THEME_ICON = {system: '🖥️', light: '☀️', dark: '🌙'};
@@ -184,6 +185,10 @@ function slotHTML(day, dir){
       ${mine || isTeamAdmin() ? `<button type="button" class="x" title="Fjern bil" data-act="delcar" data-id="${c.id}">✕</button>` : ''}</div>
       <div class="note">${phoneLink(c.phone)}</div>
       <div class="note">${esc(c.vehicle)}${kids.length ? ' · forælder til ' + esc(kids.join(', ')) : ''}${c.note ? ' · ' + esc(c.note) : ''}</div>`;
+    if (mine && c.date === D.today){
+      const ad = c.riders.map(r => byId[r]).filter(k => k && k.address);
+      if (ad.length) h += `<div class="note">📍 Afhentning i dag:</div><ul class="mylist">` + ad.map(k => `<li>${esc(k.name)}: ${esc(k.address)}</li>`).join('') + `</ul>`;
+    }
     if (c.riders.length) h += `<div class="chips">` + c.riders.map(r =>
       `<span class="chip${byId[r] && isMine(byId[r]) ? ' mine' : ''}${c.status && c.status[r] === 'noshow' ? ' warn' : ''}">${byId[r] ? childBtn(byId[r], 'chipname') : '?'}${c.status && c.status[r] ? `<span class="rmark">${RMARK[c.status[r]]}</span>` : ''}<button type="button" class="x" title="Fjern fra bilen" data-act="delrider" data-car="${c.id}" data-child="${r}">×</button></span>`).join('') + `</div>`;
     if ((mine || isTeamAdmin()) && c.riders.length && c.date && c.date <= D.today){
@@ -354,10 +359,16 @@ function kidsAndCarsPanel(D){
   if (editable.length && D.team.active) h += `<h4 class="sub">🧸 Autostol og fravær</h4><div class="hint">Børn med autostol/pude kan kun placeres i biler med ledige puder. Fravær gælder for hele den viste uge (uge ${wkNum(S.week)}).</div>` +
     editable.map(c => `<div class="row kidflags"><strong>${esc(c.name)}</strong>
       <label class="check"><input type="checkbox" data-act-change="seat" data-id="${c.id}" ${c.needs_seat ? 'checked' : ''}> autostol/pude</label>
-      <label class="check"><input type="checkbox" data-act-change="absent" data-id="${c.id}" ${(D.absent || []).includes(c.id) ? 'checked' : ''}> fraværende uge ${wkNum(S.week)}</label></div>`).join('');
+      <label class="check"><input type="checkbox" data-act-change="absent" data-id="${c.id}" ${(D.absent || []).includes(c.id) ? 'checked' : ''}> fraværende uge ${wkNum(S.week)}</label>
+      <form class="inline" data-form="childaddr" data-id="${c.id}"><input name="address" value="${esc(c.address || '')}" maxlength="120" placeholder="Afhentningsadresse (valgfri)" aria-label="Afhentningsadresse for ${esc(c.name)}"><button class="small">Gem adresse</button></form></div>`).join('') +
+    `<div class="hint">Adressen kan kun ses af barnets forældre, aktivitetens administratorer og chaufføren på selve kørselsdagen. Den står aldrig i mails, log eller eksport.</div>`;
   if (editable.length) h += `<div class="hint spaced">Fast behov for kørsel: vælg de dage og retninger, barnet normalt skal have kørsel. Nye børn starter med alle dage. Enkelte uger ændres i ugeplanen.</div>` +
     editable.map(c => needsForm(c, D)).join('');
   if (isTeamAdmin()) h += `<form class="form spaced" data-form="addchildren"><label>Tilføj børn – fornavn og efternavn (flere adskilles med komma)<input name="names" placeholder="Ida Nielsen, Agnes Holm" required></label><button class="primary">Tilføj børn</button></form>
+    <details class="add"><summary>Importér børn fra liste / CSV</summary><form class="form" data-form="importkids">
+      <div class="hint">Ét barn pr. linje: <code>Fornavn Efternavn</code> eller <code>Fornavn Efternavn;forælder@mail.dk</code>. Forælderen kobles, hvis mailen allerede er medlem. Eksisterende børn springes over.</div>
+      <label>Vælg en fil (valgfri)<input type="file" accept=".csv,.txt,text/csv,text/plain" data-act-change="importfile"></label>
+      <label>Liste<textarea name="text" rows="5" required></textarea></label><button class="primary">Importér</button></form>${S.imported ? `<div class="linkbox">Importeret: ${S.imported.added} nye, ${S.imported.skipped} fandtes allerede, ${S.imported.linked} forældre koblet${S.imported.unknown_emails.length ? '. Ikke medlem (ikke koblet): ' + esc(S.imported.unknown_emails.join(', ')) : ''}.</div>` : ''}</details>
     <div class="chips">` + D.children.map(c => `<span class="chip">${childBtn(c, 'chipname')}<button type="button" class="x" title="Fjern barn" data-act="delchild" data-id="${c.id}" data-name="${esc(c.name)}">×</button></span>`).join('') + `</div>`;
   h += `<h4 class="sub">🚗 Mine biler <small>(bruges i alle aktiviteter)</small></h4>
     <div class="hint">Opret de biler, du kører med. Pladser = børn du kan have med ud over dig selv. Hver dag vælger du selv, hvor mange pladser du tilbyder.</div>`;
@@ -377,12 +388,20 @@ function membersPanel(D){
       <div class="hint">${m.phone ? phoneLink(m.phone) : ''}${m.email ? (m.phone ? ' · ' : '') + esc(m.email) : ''}</div></td>
       <td>${ta ? `<select aria-label="Rolle" data-act-change="role" data-uid="${m.id}"><option value="member"${m.role === 'member' ? ' selected' : ''}>Medlem</option><option value="admin"${m.role === 'admin' ? ' selected' : ''}>Aktivitetsadmin</option></select>` : (m.role === 'admin' ? 'Aktivitetsadmin' : 'Medlem')}</td>
       <td class="r">${ta || m.id === S.me.id ? `<button type="button" class="x" title="${m.id === S.me.id ? 'Forlad aktiviteten' : 'Fjern fra aktiviteten'}" data-act="delmember" data-uid="${m.id}" data-self="${m.id === S.me.id ? 1 : 0}">✕</button>` : ''}</td></tr>`).join('') + `</table>`;
+  if (ta && D.members.length > 1) h += `<form class="form" data-form="transfer"><div class="hint">Overdrag administratorrollen: modtageren bliver administrator, og du bliver almindeligt medlem.</div>
+    <div class="row"><label>Overdrag til<select name="user_id">${D.members.filter(m => m.id !== S.me.id && !m.invited).map(m => `<option value="${m.id}">${esc(m.name)}</option>`).join('')}</select></label><button class="small">Overdrag</button></div></form>`;
   if (ta) h += `<form class="form" data-form="invite"><div class="hint">Invitér en forælder – de får et link på mail til at oprette en adgangskode.</div>
     <div class="row"><label>E-mail<input name="email" type="email" required></label><label>Navn (valgfrit)<input name="name" maxlength="60"></label></div>
     <div class="row"><label>Rolle<select name="role"><option value="member">Medlem</option><option value="admin">Aktivitetsadmin</option></select></label><button class="primary">Send invitation</button></div></form>${linkBox(S.link)}
     <form class="form" data-form="invitemany"><label>Invitér mange på én gang (e-mailadresser adskilt af komma eller linjeskift, højst 50)<textarea name="emails" rows="3" required></textarea></label>
       <button class="primary">Send invitationer</button></form>${S.bulk ? bulkBox() : ''}`;
   return panel('p-members', `👥 Medlemmer (${D.members.length})`, h);
+}
+function econHTML(){
+  const E = S.econ;
+  if (!E.rows.length) return '<p class="muted">Ingen gennemførte ture endnu.</p>';
+  return `<table class="t"><tr><th>${E.all_visible ? 'Chauffør' : 'Dig'}</th><th>Ture</th><th>Børn kørt</th>${E.km_per_ride ? '<th>Km</th>' : ''}</tr>` +
+    E.rows.map(r => `<tr><td>${esc(r.name)}</td><td>${r.rides}</td><td>${r.children}</td>${E.km_per_ride ? `<td>${r.km}</td>` : ''}</tr>`).join('') + '</table>';
 }
 function bulkBox(){
   return `<div class="linkbox"><strong>Resultat</strong><ul class="mylist">` + S.bulk.map(r => `<li>${esc(r.email)}: ${r.error ? '⚠ ' + esc(r.error) : r.emailed ? '✅ mail sendt' : 'mail kunne ikke sendes – link: ' + esc(r.link)}</li>`).join('') +
@@ -408,6 +427,9 @@ function settingsPanel(D){
       <label>Uger (fx 10-12, 15)<input name="weeks" placeholder="10-12, 15" required></label><button class="primary">Tilføj uger</button></form>`;
   h += `<h4 class="sub">❄ Frysning</h4><div class="hint">Fryser du planen, kan den stadig ændres, men kun med dobbelt bekræftelse, og alle medlemmer får en mail om ændringen. Brug det fx når aktiviteten starter eller lukkes.</div>
     <button type="button" data-act="freeze" data-v="${D.team.frozen_at ? 0 : 1}">${D.team.frozen_at ? 'Åbn planen' : '❄ Frys planen'}</button>
+    <h4 class="sub">🚗 Kørselsregnskab</h4><div class="hint">Valgfrit. Angiv en typisk køretur i km, så regnes gennemførte ture pr. chauffør om til kilometer. 0 = ingen kilometer.</div>
+    <form class="form" data-form="km"><div class="row"><label>Km pr. tur<input name="km" type="number" min="0" max="500" value="${D.team.km || 0}"></label><button class="small">Gem</button></div></form>
+    <button type="button" data-act="economy">Vis kørselsregnskab</button>${S.econ ? econHTML() : ''}
     <h4 class="sub">📦 Eksport og næste sæson</h4><div class="hint">Eksporten er en CSV-fil med børn, forældre, biler og ture (åbnes i Excel).</div>
     <button type="button" data-act="export">Download CSV</button>
     <form class="form spaced" data-form="copyseason"><div class="hint">Opret en ny aktivitet med samme børn, medlemmer, dage og tider. Biler kopieres ikke.</div>
@@ -637,6 +659,7 @@ document.addEventListener('click', e => {
     case 'rstatus': return act(() => api('POST', `/api/teams/${t}/cars/${d.car}/riders/${d.child}/status`, {status: d.status}));
     case 'archive': if (d.v === '0' || confirmed('Arkivér aktiviteten? Den skjules for alle medlemmer og slettes automatisk efter opbevaringsfristen.'))
       act(() => api('POST', `/api/admin/teams/${d.id}/archive`, {archived: d.v === '1'}), d.v === '1' ? 'Arkiveret' : 'Gendannet'); return;
+    case 'economy': return act(async () => { S.econ = await api('GET', `/api/teams/${t}/economy`); });
     case 'freeze': return act(() => api('POST', `/api/teams/${t}/freeze`, {frozen: d.v === '1'}), d.v === '1' ? 'Planen er frosset – medlemmerne har fået besked' : 'Planen er åbnet');
     case 'dismissbulk': S.bulk = null; return render();
     case 'calmake': return act(async () => { S.calUrl = (await api('POST', '/api/calendar', {})).url; }, 'Kalenderlink oprettet');
@@ -691,6 +714,15 @@ document.addEventListener('change', e => {
   if (el.dataset.actChange === 'liftteam'){ S.teamId = +el.value; store.set('sk_team', String(S.teamId)); S.lifts = null; return act(() => Promise.resolve()); }
   if (el.dataset.actChange === 'liftsub') return act(() => api('POST', `/api/teams/${S.teamId}/lifts/subscribe`, {subscribed: el.checked}), el.checked ? 'Du får mail om nye ønsker' : 'Abonnement slået fra');
   if (el.dataset.actChange === 'liftrt'){ const r = $('#rt-row'); if (r) r.hidden = !el.checked; return; }
+  if (el.dataset.actChange === 'importfile'){
+    const file = el.files && el.files[0];
+    if (!file) return;
+    if (file.size > 15000) return toast('Filen er for stor (højst ca. 15 KB)');
+    const reader = new FileReader();
+    reader.onload = () => { const ta = el.form.querySelector('textarea'); if (ta) ta.value = String(reader.result || ''); };
+    reader.readAsText(file);
+    return;
+  }
   if (el.dataset.actChange === 'seat') return act(() => api('POST', `/api/teams/${S.teamId}/children/${el.dataset.id}/seat`, {needs_seat: el.checked}), 'Gemt');
   if (el.dataset.actChange === 'absent') return act(async () => {
     const r = await api('POST', `/api/teams/${S.teamId}/absence`, {child_id: +el.dataset.id, week: S.week, absent: el.checked});
@@ -751,6 +783,10 @@ document.addEventListener('submit', async e => {
       if ('roundtrip' in v){ body.return_date = v.return_date; body.return_time = v.return_time; if (!v.return_time) throw new Error('Skriv tidspunkt for returen'); }
       await api('POST', `/api/teams/${t}/lifts`, body); f.reset();
     }, 'Dit ønske er sendt');
+    case 'childaddr': return act(() => api('POST', `/api/teams/${t}/children/${d.id}/address`, {address: v.address}), 'Adresse gemt');
+    case 'importkids': return act(async () => { S.imported = await api('POST', `/api/teams/${t}/children-import`, {text: v.text}); }, 'Importeret');
+    case 'transfer': if (confirmed('Overdrag administratorrollen? Du bliver almindeligt medlem af aktiviteten.')) act(() => api('POST', `/api/teams/${t}/transfer`, {user_id: +v.user_id}), 'Rollen er overdraget'); return;
+    case 'km': return act(() => api('POST', `/api/teams/${t}/km`, {km: +v.km || 0}), 'Gemt');
     case 'invitemany': return act(async () => { S.bulk = (await api('POST', `/api/teams/${t}/invite-many`, {emails: v.emails, role: 'member'})).results; });
     case 'copyseason': {
       let weeks;

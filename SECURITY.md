@@ -46,3 +46,8 @@ sikre grundlag, information til de registrerede og sletning efter behov. Sletter
 ## Kalenderlink og frysning (1.6.0)
 
 Kalenderlinket er en hemmelighed: hvem som helst med linket kan se brugerens kørsler og børnenes fornavne (ikke telefonnumre). Kun en hash gemmes, og linket kan nulstilles eller slettes under Konto. Linket kan hentes højst 120 gange i timen pr. IP. En frossen plan kan ændres af medlemmer med dobbelt bekræftelse; alle ændringer logges og mailes til medlemmerne.
+
+
+## Adresser (1.8.0)
+
+Afhentningsadresser vises kun for barnets forældre, aktivitetens administratorer og chaufføren på kørselsdagen. De sendes aldrig i mails og skrives ikke i logfilen. Del ikke skærmbilleder af planen uden at tjekke, om der står adresser.

@@ -207,3 +207,11 @@ textarea{width:100%;font:inherit;padding:.5rem .6rem;border:1px solid var(--line
 .lift.open{border-left-color:var(--warn)}
 .lift.taken{border-left-color:var(--ok,#2e7d4f)}
 [hidden]{display:none!important}
+
+/* v1.8.0 */
+form.inline{display:inline-flex;gap:.4rem;align-items:center;flex-wrap:wrap}
+form.inline input{min-width:14rem}
+
+/* v1.8.0 */
+form.inline{display:inline-flex;gap:.4rem;align-items:center;flex-wrap:wrap}
+form.inline input{min-width:14rem}

@@ -1375,3 +1375,120 @@ class LiftTests(unittest.TestCase):
         self.assertIn("Kører", b_ics)
         self.assertNotIn("VEVENT", c_ics)
         self.assertNotIn("12 34 56 78", a_ics + b_ics)
+
+
+class V18Tests(unittest.TestCase):
+    """Adresser, påmindelse 1 time før, CSV-import, overdragelse af administratorrolle og kørselsregnskab."""
+
+    def setUp(self):
+        server._hits.clear()
+        self.admin = admin_client()
+        self.t = new_team(self.admin)
+        self.admin.ok("POST", f"/api/teams/{self.t}/children", {"names": "Ida Nielsen, Agnes Holm"})
+        self.kids = {c["name"]: c["id"] for c in self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")["children"]}
+        self.d, self.did = new_user(self.admin, self.t)
+        self.p, self.pid = new_user(self.admin, self.t)
+        self.o, self.oid = new_user(self.admin, self.t)
+        self.ida = self.kids["Ida Nielsen"]
+        self.p.ok("POST", f"/api/teams/{self.t}/mychildren", {"child_ids": [self.ida]})
+
+    def child(self, who, wk=FUTURE):
+        return next(c for c in who.ok("GET", f"/api/teams/{self.t}/week/{wk}")["children"] if c["id"] == self.ida)
+
+    def car(self, week, day=0, dr="aflever"):
+        vid = self.d.ok("POST", "/api/vehicles", {"name": "Bil", "capacity": 4})["id"]
+        return self.d.ok("POST", f"/api/teams/{self.t}/cars", {"week": week, "day": day, "dir": dr, "vehicle_id": vid, "seats": 3})["id"]
+
+    # --- adresser ---
+    def test_address_only_visible_to_parent_admin_and_todays_driver(self):
+        self.assertEqual(self.o.code("POST", f"/api/teams/{self.t}/children/{self.ida}/address", {"address": "Vej 1"}), 403)
+        self.assertEqual(self.p.code("POST", f"/api/teams/{self.t}/children/{self.ida}/address", {"address": "x" * 121}), 400)
+        self.p.ok("POST", f"/api/teams/{self.t}/children/{self.ida}/address", {"address": "Birkevej 12, Virring"})
+        self.assertEqual(self.child(self.p)["address"], "Birkevej 12, Virring")
+        self.assertEqual(self.child(self.admin)["address"], "Birkevej 12, Virring")
+        self.assertEqual(self.child(self.o)["address"], "")
+        # chaufføren ser kun adressen på kørselsdagen, ikke på andre dage
+        self.assertEqual(self.child(self.d, RECENT)["address"], "")
+        y, w, wd = server.today().isocalendar()
+        this = f"{y}-W{w:02d}"
+        car = self.car(this, day=wd - 1)
+        self.d.ok("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": self.ida})
+        self.assertEqual(self.child(self.d, this)["address"], "Birkevej 12, Virring")
+        self.assertEqual(self.child(self.o, this)["address"], "")
+        # aldrig i loggen
+        log = self.admin.ok("GET", f"/api/teams/{self.t}/log")["log"]
+        self.assertFalse(any("Birkevej" in x["detail"] for x in log))
+        self.assertNotIn("Birkevej", self.admin.ok("GET", f"/api/teams/{self.t}/export")["csv"])
+
+    # --- 1 time før ---
+    def test_hour_reminder_driver_parents_once_and_opt_out(self):
+        wk = "2027-W11"
+        self.admin.ok("POST", f"/api/teams/{self.t}/times", {"times": [{"day": 0, "dir": "aflever", "time": "16:30"}]})
+        car = self.car(wk)
+        self.d.ok("POST", f"/api/teams/{self.t}/cars/{car}/riders", {"child_id": self.ida})
+        dt = server.dt
+        with Recorder() as rec:
+            self.assertEqual(server.send_hour_reminders(dt.datetime(2027, 3, 15, 14, 0)), 0)  # for tidligt
+            self.assertEqual(server.send_hour_reminders(dt.datetime(2027, 3, 15, 16, 45)), 0)  # for sent
+            self.assertEqual(server.send_hour_reminders(dt.datetime(2027, 3, 15, 15, 40)), 2)
+            self.assertEqual(server.send_hour_reminders(dt.datetime(2027, 3, 15, 15, 50)), 0)  # kun én gang
+        to = {m[0]: m for m in rec.sent}
+        self.assertIn("Ida Nielsen", to[parent_email(self.admin, self.did)][2])  # chaufføren ser børnenes navne
+        self.assertIn("kl. 16:30", to[parent_email(self.admin, self.pid)][1])
+        self.assertNotIn("12 34 56 78", "".join(m[2] for m in rec.sent))
+        with closing(server.db()) as c, c:
+            c.execute("DELETE FROM reminders_sent")
+        self.p.ok("POST", "/api/account", {"name": "P", "phone": "12 34 56 78", "remind": False})
+        with Recorder() as rec:
+            self.assertEqual(server.send_hour_reminders(dt.datetime(2027, 3, 15, 15, 40)), 1)
+
+    def test_hour_reminder_for_adult_lift(self):
+        day = server.today() + server.dt.timedelta(days=0)
+        self.o.ok("POST", f"/api/teams/{self.t}/lifts", {"origin": "A", "dest": "B", "date": day.isoformat(), "time": "18:00"})
+        lid = self.d.ok("GET", f"/api/teams/{self.t}/lifts")["lifts"][0]["id"]
+        self.d.ok("POST", f"/api/teams/{self.t}/lifts/{lid}/take", {})
+        with Recorder() as rec:
+            n = server.send_hour_reminders(server.dt.datetime.combine(day, server.dt.time(17, 20)))
+        self.assertEqual(n, 2)
+        self.assertEqual(sorted(m[0] for m in rec.sent), sorted([parent_email(self.admin, self.did), parent_email(self.admin, self.oid)]))
+
+    # --- import ---
+    def test_import_children_links_known_parents_and_skips_existing(self):
+        pe = parent_email(self.admin, self.pid)
+        text = f"Navn;Forælder\nIda Nielsen;{pe}\nMaja Berg;{pe}\nSofie Lund;ukendt@example.com\nOtto Hansen\n"
+        self.assertEqual(self.p.code("POST", f"/api/teams/{self.t}/children-import", {"text": text}), 403)
+        r = self.admin.ok("POST", f"/api/teams/{self.t}/children-import", {"text": text})
+        self.assertEqual((r["added"], r["skipped"], r["unknown_emails"]), (3, 1, ["ukendt@example.com"]))
+        self.assertEqual(r["linked"], 1)  # Maja; Ida var allerede koblet
+        names = [c["name"] for c in self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")["children"]]
+        self.assertEqual(len(names), 5)
+        self.assertEqual(self.admin.code("POST", f"/api/teams/{self.t}/children-import", {"text": "Fornavn"}), 400)
+        self.assertEqual(self.admin.code("POST", f"/api/teams/{self.t}/children-import", {"text": ""}), 400)
+
+    # --- overdragelse ---
+    def test_transfer_admin_role(self):
+        new_admin, nid = new_user(self.admin, self.t)
+        a2, a2id = new_user(self.admin, self.t)
+        self.assertEqual(a2.code("POST", f"/api/teams/{self.t}/transfer", {"user_id": nid}), 403)
+        self.admin.ok("POST", f"/api/teams/{self.t}/members/{a2id}", {"role": "admin"})
+        outsider, oid = new_user(self.admin, new_team(self.admin))
+        self.assertEqual(a2.code("POST", f"/api/teams/{self.t}/transfer", {"user_id": oid}), 404)
+        self.assertEqual(a2.code("POST", f"/api/teams/{self.t}/transfer", {"user_id": a2id}), 400)
+        with Recorder() as rec:
+            a2.ok("POST", f"/api/teams/{self.t}/transfer", {"user_id": nid})
+        self.assertEqual([m[0] for m in rec.sent], [parent_email(self.admin, nid)])
+        roles = {m["id"]: m["role"] for m in self.admin.ok("GET", f"/api/teams/{self.t}/week/{FUTURE}")["members"]}
+        self.assertEqual((roles[nid], roles[a2id]), ("admin", "member"))
+
+    # --- regnskab ---
+    def test_economy_counts_only_past_rides_and_hides_others(self):
+        self.admin.ok("POST", f"/api/teams/{self.t}/km", {"km": 12})
+        self.assertEqual(self.p.code("POST", f"/api/teams/{self.t}/km", {"km": 5}), 403)
+        past = self.car(PAST)
+        self.d.ok("POST", f"/api/teams/{self.t}/cars/{past}/riders", {"child_id": self.ida})
+        self.car(FUTURE)
+        r = self.admin.ok("GET", f"/api/teams/{self.t}/economy")
+        self.assertEqual(r["km_per_ride"], 12)
+        self.assertEqual([(x["rides"], x["children"], x["km"]) for x in r["rows"]], [(1, 1, 12)])
+        self.assertEqual(len(self.o.ok("GET", f"/api/teams/{self.t}/economy")["rows"]), 0)  # kun egne tal
+        self.assertEqual(len(self.d.ok("GET", f"/api/teams/{self.t}/economy")["rows"]), 1)

@@ -162,3 +162,10 @@ Et eksternt teknisk review (december 2026) pegede på, at appen løste "hvem kø
 - **Tur/retur = to ben** med samme `pair_id`, fordi returen ofte har en anden chauffør og et andet tidspunkt. Et ben kan tages af én chauffør; "nogen nåede det først" afgøres atomisk i databasen (`UPDATE … WHERE driver_id IS NULL`).
 - **"Abonnere på at tage en tur"** er tolket som to ting: at *tage* (tilmelde sig som chauffør på) en konkret tur, og at *abonnere* på besked om nye ønsker. Gentagne, faste ture (fx hver torsdag) er ikke bygget; det kan tilføjes, hvis behovet er der.
 - **Persondata:** navn og telefonnummer vises kun for aktivitetens medlemmer i appen; mails og kalender indeholder ingen telefonnumre. Antal åbne ønsker pr. bruger er begrænset (30).
+
+## G. v1.8.0
+
+- **Adresser** er den mest følsomme oplysning i appen. Derfor: valgfri, ét fritekstfelt, læsbar for forældre, administratorer og dagens chauffør (afgøres på serveren i `r_week`, ikke i klienten), og aldrig i mails, log, eksport, kalender eller sæsonkopi. Logger kun, *at* en adresse blev ændret.
+- **Påmindelse 1 time før** bruger aktivitetens tidspunkter. Uden tidspunkt for dagen sendes der ingen, fordi systemet ikke gætter. En separat tråd tjekker hvert 5. minut; dedupering i `reminders_sent`.
+- **Regnskab** er bevidst enkelt: ture × km pr. tur. Det er ikke en refusionsberegning. Administratorer ser alle, andre kun sig selv, så tallene ikke bliver et pres på enkelte familier.
+- **Overdragelse** er atomisk (modtager op, afgiver ned i samme transaktion), så en aktivitet aldrig står uden administrator.
