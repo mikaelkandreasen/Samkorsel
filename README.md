@@ -5,7 +5,7 @@ forældre opretter deres biler, tilbyder pladser pr. dag og sætter børn med �
 
 - Ingen tredjepartsafhængigheder: kun Python-standardbiblioteket og SQLite
 - Kører i Docker, data i én SQLite-fil med automatisk backup
-- Dansk brugerflade · [MIT-licens](LICENSE) · [Changelog](CHANGELOG.md) · [Designbeslutninger](docs/DESIGNBESLUTNINGER.md)
+- Dansk brugerflade · [MIT-licens til koden](LICENSE) · [SAEM Design-licens](LICENSE-DESIGN.md) · [Changelog](CHANGELOG.md) · [Designbeslutninger](docs/DESIGNBESLUTNINGER.md)
 
 ## Funktioner
 
@@ -122,7 +122,9 @@ og vises nederst i appen. En udgivelse sker ved at pushe en ændret `app/VERSION
 
 ## Licens
 
-[MIT](LICENSE) © 2026 DIY_Solutions_By_Mikael
+- **Kode:** [MIT](LICENSE) © 2026 DIY_Solutions_By_Mikael
+- **Design** (logo, favicon, stylesheet og udformning): proprietær, alle rettigheder forbeholdes, se [LICENSE-DESIGN.md](LICENSE-DESIGN.md). Du må køre appen som udgivet, men skal fjerne eller erstatte designfilerne, hvis du udgiver en fork.
+- **Skrifttype** (SAEM Normal): SIL Open Font License 1.1, se `app/static/fonts/OFL.txt`.
 
 ## Brugerfladen
 

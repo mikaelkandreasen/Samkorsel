@@ -603,7 +603,7 @@ function render(){
   else if (S.view === 'accept') h = acceptHTML();
   else h = headerHTML() + (S.view === 'team' ? teamHTML() : `<main>${S.view === 'account' ? accountHTML() : S.view === 'lifts' ? liftsHTML() : adminHTML()}</main>`);
   if (S.modal && S.view === 'team') h += modalHTML();
-  if (S.version && S.view !== 'login' && S.view !== 'accept') h += `<footer class="foot">Samkørsel v${esc(S.version)} · MIT-licens</footer>`;
+  if (S.version && S.view !== 'login' && S.view !== 'accept') h += `<footer class="foot">Samkørsel v${esc(S.version)} · Kode: MIT-licens · Design © SAEM</footer>`;
   $('#app').innerHTML = h;
   const nsb = document.querySelector('.sidebar');
   if (nsb) nsb.scrollTop = sbTop;

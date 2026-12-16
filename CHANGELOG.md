@@ -5,6 +5,16 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.8.3] - 2026-12-16
+
+### Ændret
+- Licens: koden er fortsat MIT, men SAEM-designet (logo, favicon, stylesheet og udformning) er nu proprietært og dækket af `LICENSE-DESIGN.md`. Fonten SAEM Normal er uændret under SIL OFL 1.1. Fodtekst, README og Docker-label er opdateret.
+
+## [1.8.2] - 2026-12-16
+
+### Ændret
+- Designet følger nu SAEM-designreglerne: næsten skarpe hjørner (2 px) i stedet for runde, ingen skygger (linjer og omrids i stedet), og kun SAEM-farver. Advarsler er mørkerød, og bekræftelser er SAEM-grøn.
+
 ## [1.8.1] - 2026-12-14
 
 ### Ændret

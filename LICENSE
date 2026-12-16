@@ -1,3 +1,15 @@
+Omfang / Scope
+
+Denne licens (MIT) gælder for programkoden i dette lager. Den gælder IKKE for SAEM-designet:
+logo, favicon, stylesheet og den visuelle udformning, som er opregnet i LICENSE-DESIGN.md.
+Designet er proprietært, og alle rettigheder til det forbeholdes. Skrifttyperne i
+app/static/fonts er undtaget fra begge licenser og følger SIL Open Font License 1.1 (app/static/fonts/OFL.txt).
+
+This MIT licence covers the program code only. It does not cover the SAEM design (logo, favicon,
+stylesheet and visual presentation) listed in LICENSE-DESIGN.md, which is proprietary.
+
+----------------------------------------------------------------------------------------------
+
 MIT License
 
 Copyright (c) 2026 DIY_Solutions_By_Mikael
