@@ -5,6 +5,11 @@ og versionerne følger [Semantic Versioning](https://semver.org/lang/da/).
 
 ## [Unreleased]
 
+## [1.8.4] - 2026-12-17
+
+### Sikkerhed
+- `cloudflared` er hævet fra 2026.5.0 til 2026.11.0 (standardværdien i `docker-compose.yml` og i `.env.example`). Version 2026.5.2 rettede to moderate sårbarheder i afhængigheder, og de nyere versioner normaliserer URL-stier, før reglerne matches.
+
 ## [1.8.3] - 2026-12-16
 
 ### Ændret

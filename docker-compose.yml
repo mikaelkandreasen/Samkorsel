@@ -47,7 +47,7 @@ services:
   # Valgfri Cloudflare Tunnel i samme stack. Aktiveres med COMPOSE_PROFILES=tunnel og CLOUDFLARE_TUNNEL_TOKEN.
   # I Cloudflare Zero Trust peger "Public hostname" på http://samkorsel:8080
   cloudflared:
-    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:-2026.5.0}
+    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:-2026.11.0}
     profiles: ["tunnel"]
     container_name: samkorsel-cloudflared
     restart: unless-stopped
